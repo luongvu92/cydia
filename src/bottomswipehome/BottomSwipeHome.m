@@ -17,6 +17,11 @@
 - (void)setIntent:(int)intent;
 - (void)setName:(NSString *)name;
 - (void)homeButtonShowPasscodeRecognizerRequestsPasscodeUIToBeShown:(id)recognizer;
+- (void)noteMenuButtonSinglePress;
+- (id)_userAuthController;
+- (BOOL)hasPasscodeSet;
+- (BOOL)isAuthenticated;
+- (BOOL)_isPasscodeVisible;
 - (BOOL)handleHomeButtonSinglePressUp;
 - (BOOL)isShowingHomescreen;
 - (void)_returnToHomeScreenWithCompletion:(void (^)(BOOL))completion;
@@ -25,8 +30,6 @@
 - (UIView *)viewForSystemGestureRecognizer:(UIGestureRecognizer *)recognizer;
 - (id)_accessibilityFrontMostApplication;
 @end
-
-static id BSHUnusedWarningSuppressor __attribute__((unused)) = nil;
 
 static void BSHLog(NSString *fmt, ...) {
     va_list args;
@@ -54,7 +57,6 @@ static void BSHLog(NSString *fmt, ...) {
 }
 
 // 100% of bottom edge dedicated to Unlock (LockScreen) / Home (Inside App / Switcher); Control Center reveal disabled.
-static const CGFloat kBSHHomeZoneWidthRatio = 1.0f;
 
 typedef NS_ENUM(NSInteger, BSHGestureMode) {
     BSHGestureModePassThrough = 0,
@@ -125,27 +127,38 @@ static void BSHPerformUnlockOrHome(void) {
         id ls = (lsCls && [lsCls respondsToSelector:@selector(sharedInstance)]) ? [lsCls sharedInstance] : nil;
         if (!ls) return;
 
+        id auth = [ls respondsToSelector:@selector(_userAuthController)] ? [ls _userAuthController] : nil;
+        BOOL hasPass = (auth && [auth respondsToSelector:@selector(hasPasscodeSet)]) ? [auth hasPasscodeSet] : NO;
+        BOOL isAuth = (auth && [auth respondsToSelector:@selector(isAuthenticated)]) ? [auth isAuthenticated] : YES;
+
         Class reqCls = objc_getClass("SBLockScreenUnlockRequest");
         if (reqCls && [ls respondsToSelector:@selector(unlockWithRequest:completion:)]) {
             id req = [[reqCls alloc] init];
             if (req) {
-                if ([req respondsToSelector:@selector(setSource:)]) [req setSource:23];
-                if ([req respondsToSelector:@selector(setIntent:)]) [req setIntent:2];
-                if ([req respondsToSelector:@selector(setName:)]) [req setName:@"SBDashBoardSlideUpToAppController"];
+                if ([req respondsToSelector:@selector(setSource:)]) [req setSource:10];
+                if ([req respondsToSelector:@selector(setIntent:)]) [req setIntent:3];
+                if ([req respondsToSelector:@selector(setName:)]) [req setName:@"BSHBottomSwipeUnlock"];
                 [ls unlockWithRequest:req completion:^(BOOL ok) {
-                    BSHLog(@"LockScreen unlockWithRequest completion ok=%d locked=%d", ok, BSHIsScreenLocked());
+                    BSHLog(@"LockScreen unlockWithRequest(10,3) ok=%d uiLocked=%d lsVis=%d passVis=%d",
+                           ok,
+                           [ls respondsToSelector:@selector(isUILocked)] ? [ls isUILocked] : -1,
+                           [ls respondsToSelector:@selector(isLockScreenVisible)] ? [ls isLockScreenVisible] : -1,
+                           [ls respondsToSelector:@selector(_isPasscodeVisible)] ? [ls _isPasscodeVisible] : -1);
                 }];
             }
         }
 
         BOOL unlocked = !BSHIsScreenLocked();
         if (!unlocked && [ls respondsToSelector:@selector(unlockUIFromSource:withOptions:)]) {
-            unlocked = [ls unlockUIFromSource:23 withOptions:@{@"SBUIUnlockOptionsTurnOnScreenFirstKey": @YES}];
+            unlocked = [ls unlockUIFromSource:10 withOptions:@{@"SBUIUnlockOptionsTurnOnScreenFirstKey": @YES}];
         }
-        if (BSHIsScreenLocked() && [ls respondsToSelector:@selector(_attemptUnlockWithPasscode:finishUIUnlock:)]) {
-            unlocked = [ls _attemptUnlockWithPasscode:nil finishUIUnlock:YES];
+        if (BSHIsScreenLocked() && !hasPass && [ls respondsToSelector:@selector(noteMenuButtonSinglePress)]) {
+            [ls noteMenuButtonSinglePress];
         }
-        BSHLog(@"LockScreen swipe-up unlock -> ok=%d stillLocked=%d", unlocked, BSHIsScreenLocked());
+        BSHLog(@"LockScreen swipe-up unlock -> ok=%d hasPass=%d isAuth=%d uiLocked=%d passVis=%d",
+               unlocked, hasPass, isAuth,
+               [ls respondsToSelector:@selector(isUILocked)] ? [ls isUILocked] : -1,
+               [ls respondsToSelector:@selector(_isPasscodeVisible)] ? [ls _isPasscodeVisible] : -1);
         if (BSHIsScreenLocked() && [ls respondsToSelector:@selector(homeButtonShowPasscodeRecognizerRequestsPasscodeUIToBeShown:)]) {
             [ls homeButtonShowPasscodeRecognizerRequestsPasscodeUIToBeShown:nil];
         }
