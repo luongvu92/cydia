@@ -39,6 +39,9 @@
 - (void)setPasscodeVisible:(BOOL)visible animated:(BOOL)animated;
 - (BOOL)unlockUIFromSource:(int)source withOptions:(NSDictionary *)options;
 - (BOOL)launchApplicationWithIdentifier:(NSString *)identifier suspended:(BOOL)suspended;
+- (void)_layoutMediaControls;
+- (void)updateForPresentation:(id)presentation;
++ (CGRect)suggestedFrameForMediaControlsForPageBounds:(CGRect)bounds;
 @end
 
 static void YTSBLog(NSString *fmt, ...) {
@@ -215,15 +218,16 @@ static BOOL YTSBDeadZonesIntersectsFixedRect(CGRect fixedRect) {
 }
 
 static CGRect YTSBSafeCardFrameForHost(UIView *hostView, BOOL forLockScreen, CGRect *outFixedRect) {
+    (void)forLockScreen;
     CGRect b = hostView ? hostView.bounds : CGRectMake(0, 0, 768.0f, 1024.0f);
     CGFloat W = b.size.width > 100.0f ? b.size.width : 768.0f;
     CGFloat H = b.size.height > 100.0f ? b.size.height : 1024.0f;
     CGFloat cardW = MIN(314.0f, MAX(230.0f, W - 28.0f));
     CGFloat cardH = 148.0f;
 
-    CGFloat topY = forLockScreen ? 24.0f : 24.0f;
+    CGFloat topY = 24.0f;
     CGFloat midY = MAX(24.0f, (H - cardH) * 0.5f);
-    CGFloat botY = MAX(24.0f, H - cardH - (forLockScreen ? 54.0f : 44.0f));
+    CGFloat botY = MAX(24.0f, H - cardH - 44.0f);
 
     CGRect cands[8] = {
         CGRectMake(W - cardW - 14.0f, topY, cardW, cardH),
@@ -809,16 +813,16 @@ static NSString *YTSBFormatSeconds(double sec) {
     Class mcCls = objc_getClass("SBMediaController");
     id mc = (mcCls && [mcCls respondsToSelector:@selector(sharedInstance)]) ? [mcCls sharedInstance] : nil;
     id info = (mc && [mc respondsToSelector:@selector(_nowPlayingInfo)]) ? [mc _nowPlayingInfo] : nil;
-    BOOL playing = (mc && [mc respondsToSelector:@selector(isPlaying)]) ? [mc isPlaying] : NO;
+    BOOL mcPlaying = (mc && [mc respondsToSelector:@selector(isPlaying)]) ? [mc isPlaying] : NO;
     id app = (mc && [mc respondsToSelector:@selector(nowPlayingApplication)]) ? [mc nowPlayingApplication] : nil;
-    if (!playing && !app && (![info isKindOfClass:[NSDictionary class]] || [info count] == 0)) {
+    if (!mcPlaying && !self.hasMediaState && !app && (![info isKindOfClass:[NSDictionary class]] || [info count] == 0)) {
         [self onOpenYouTubeTap];
         return;
     }
     BOOL ok = (mc && [mc respondsToSelector:@selector(togglePlayPause)]) ? [mc togglePlayPause] : NO;
     BOOL mrOk = NO;
     if (!ok && pMRSendCmd) mrOk = pMRSendCmd(gMRCmdTogglePlayPause, NULL);
-    YTSBLog(@"SB Card TOGGLE wasPlaying=%d mcOk=%d mrOk=%d", playing, ok, mrOk);
+    YTSBLog(@"SB Card TOGGLE mcPlaying=%d hasMedia=%d mcOk=%d mrOk=%d", mcPlaying, self.hasMediaState, ok, mrOk);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self refreshState];
     });
@@ -952,37 +956,232 @@ static NSString *YTSBFormatSeconds(double sec) {
 
 static const void *kYTSBNCHostKey = &kYTSBNCHostKey;
 static const void *kYTSBNCTimerKey = &kYTSBNCTimerKey;
-static const void *kYTSBLSHostKey = &kYTSBLSHostKey;
-static const void *kYTSBLSTimerKey = &kYTSBLSTimerKey;
+static const void *kYTSBOrigArtFrameKey = &kYTSBOrigArtFrameKey;
 static __weak YTSBMediaHostView *gYTSBActiveNCHost = nil;
-static __weak YTSBMediaHostView *gYTSBActiveLSHost = nil;
-static BOOL gYTSBLSPasscodeVisible = NO;
 
-static void YTSBSyncLockScreenHostVisibility(YTSBMediaHostView *host) {
-    if (!host) return;
-    Class lsCls = objc_getClass("SBLockScreenManager");
-    id ls = (lsCls && [lsCls respondsToSelector:@selector(sharedInstanceIfExists)]) ? [lsCls sharedInstanceIfExists] : nil;
-    id db = (ls && [ls respondsToSelector:@selector(dashBoardViewController)]) ? [ls dashBoardViewController] : nil;
-    BOOL passVis = gYTSBLSPasscodeVisible;
-    if (ls && [ls respondsToSelector:@selector(_isPasscodeVisible)] && [ls _isPasscodeVisible]) passVis = YES;
-    if (db && [db respondsToSelector:@selector(isPasscodeLockVisible)] && [db isPasscodeLockVisible]) passVis = YES;
+// Relocate native Lock Screen media controls & artwork cleanly outside TouchDeadZone (no duplicate NC card on Lock Screen)
+static __weak UIViewController *gYTSBActiveDBControlsVC = nil;
+static __weak UIViewController *gYTSBActiveDBArtworkVC = nil;
+static CGRect gYTSBLastSafeCtrlFrame = {{0, 0}, {0, 0}};
+static BOOL gYTSBLSCtrlShifted = NO;
+static CGRect gYTSBLastLoggedCtrlFrame = {{0, 0}, {0, 0}};
+static CGRect gYTSBLastLoggedArtFrame = {{0, 0}, {0, 0}};
 
-    Class mcCls = objc_getClass("SBMediaController");
-    id mc = (mcCls && [mcCls respondsToSelector:@selector(sharedInstance)]) ? [mcCls sharedInstance] : nil;
-    NSDictionary *info = (mc && [mc respondsToSelector:@selector(_nowPlayingInfo)]) ? [mc _nowPlayingInfo] : nil;
-    BOOL isPlay = (mc && [mc respondsToSelector:@selector(isPlaying)]) ? [mc isPlaying] : NO;
-    id app = (mc && [mc respondsToSelector:@selector(nowPlayingApplication)]) ? [mc nowPlayingApplication] : nil;
-    BOOL hasMedia = host.cardView.hasMediaState || isPlay || app != nil || ([info isKindOfClass:[NSDictionary class]] && [info count] > 0);
+static id YTSBGetIvarObj(id obj, const char *name) {
+    if (!obj || !name) return nil;
+    Ivar iv = class_getInstanceVariable([obj class], name);
+    if (!iv) return nil;
+    return object_getIvar(obj, iv);
+}
 
-    BOOL shouldHide = passVis || !hasMedia;
-    if (host.hidden != shouldHide) {
-        host.hidden = shouldHide;
-        YTSBLog(@"LS Card hidden=%d (passVis=%d hasMedia=%d isPlay=%d app=%d infoCnt=%lu)",
-                shouldHide, passVis, hasMedia, isPlay, app != nil,
-                (unsigned long)([info isKindOfClass:[NSDictionary class]] ? [info count] : 0));
+static CGRect YTSBConvertRectToFixedSpaceForLockVC(UIView *pageView, CGRect rectInView) {
+    UIScreen *scr = [UIScreen mainScreen];
+    id fixedSpace = (scr && [scr respondsToSelector:@selector(fixedCoordinateSpace)]) ? scr.fixedCoordinateSpace : nil;
+    if (!fixedSpace || !pageView) return rectInView;
+    if (pageView.window && [pageView respondsToSelector:@selector(convertRect:toCoordinateSpace:)]) {
+        return [pageView convertRect:rectInView toCoordinateSpace:fixedSpace];
     }
-    if (!shouldHide && host.superview) {
-        [host.superview bringSubviewToFront:host];
+    CGRect fixedBounds = scr.fixedCoordinateSpace.bounds;
+    CGFloat fW = fixedBounds.size.width > 100.0f ? fixedBounds.size.width : 768.0f;
+    CGFloat fH = fixedBounds.size.height > 100.0f ? fixedBounds.size.height : 1024.0f;
+    CGFloat pW = pageView.bounds.size.width;
+    UIInterfaceOrientation orient = [[UIApplication sharedApplication] statusBarOrientation];
+    CGFloat x = rectInView.origin.x;
+    CGFloat y = rectInView.origin.y;
+    CGFloat w = rectInView.size.width;
+    CGFloat h = rectInView.size.height;
+    if (orient == UIInterfaceOrientationLandscapeLeft || orient == UIInterfaceOrientationLandscapeRight) {
+        CGFloat xOff = (pageView.frame.origin.x > 10.0f)
+            ? pageView.frame.origin.x
+            : ((pW > 100.0f && pW < fH - 100.0f) ? (fH - pW) : 0.0f);
+        CGFloat xw = x + xOff;
+        if (orient == UIInterfaceOrientationLandscapeLeft) {
+            return CGRectMake(y, fH - (xw + w), h, w);
+        }
+        return CGRectMake(fW - (y + h), xw, h, w);
+    } else if (orient == UIInterfaceOrientationPortraitUpsideDown) {
+        return CGRectMake(fW - (x + w), fH - (y + h), w, h);
+    }
+    return rectInView;
+}
+
+static BOOL YTSBLockControlsFrameHitsDeadZone(UIView *pageView, CGRect ctrlFrame, CGRect *outFixedBand) {
+    CGFloat cw = ctrlFrame.size.width;
+    CGFloat ch = ctrlFrame.size.height;
+    CGFloat horizInset = (cw <= 560.0f) ? 80.0f : 160.0f;
+    if (cw - horizInset * 2.0f < 140.0f) horizInset = MAX(16.0f, (cw - 140.0f) * 0.5f);
+    CGRect band = CGRectMake(ctrlFrame.origin.x + horizInset,
+                             ctrlFrame.origin.y + 34.0f,
+                             MAX(80.0f, cw - horizInset * 2.0f),
+                             MAX(100.0f, ch - 62.0f));
+    CGRect fixedR = YTSBConvertRectToFixedSpaceForLockVC(pageView, CGRectInset(band, -6.0f, -6.0f));
+    if (outFixedBand) *outFixedBand = fixedR;
+    return YTSBDeadZonesIntersectsFixedRect(fixedR);
+}
+
+static CGRect YTSBSafeLockControlsFrameForPageView(UIView *pageView, CGRect origCtrl, BOOL *outShifted, CGRect *outFixedBand) {
+    if (outShifted) *outShifted = NO;
+    CGRect b = pageView ? pageView.bounds : origCtrl;
+    CGFloat H = b.size.height;
+    CGFloat ch = origCtrl.size.height;
+    if (H < ch + 60.0f || ch < 120.0f) {
+        if (outFixedBand) *outFixedBand = origCtrl;
+        return origCtrl;
+    }
+
+    CGRect fixedOrig = CGRectZero;
+    if (!YTSBLockControlsFrameHitsDeadZone(pageView, origCtrl, &fixedOrig)) {
+        if (outFixedBand) *outFixedBand = fixedOrig;
+        return origCtrl;
+    }
+
+    CGFloat maxY = H - ch - 18.0f;
+    for (CGFloat cy = MAX(24.0f, origCtrl.origin.y + 12.0f); cy <= maxY; cy += 12.0f) {
+        CGRect cand = CGRectMake(origCtrl.origin.x, cy, origCtrl.size.width, ch);
+        CGRect fixedCand = CGRectZero;
+        if (!YTSBLockControlsFrameHitsDeadZone(pageView, cand, &fixedCand)) {
+            if (outShifted) *outShifted = YES;
+            if (outFixedBand) *outFixedBand = fixedCand;
+            return cand;
+        }
+    }
+    if (maxY > origCtrl.origin.y + 12.0f) {
+        CGRect candMax = CGRectMake(origCtrl.origin.x, maxY, origCtrl.size.width, ch);
+        CGRect fixedCand = CGRectZero;
+        if (!YTSBLockControlsFrameHitsDeadZone(pageView, candMax, &fixedCand)) {
+            if (outShifted) *outShifted = YES;
+            if (outFixedBand) *outFixedBand = fixedCand;
+            return candMax;
+        }
+    }
+    if (outFixedBand) *outFixedBand = fixedOrig;
+    return origCtrl;
+}
+
+static void YTSBApplySafeArtworkLayout(UIViewController *artVC) {
+    if (!artVC || ![artVC isViewLoaded] || !artVC.view) return;
+    UIView *artView = (UIView *)YTSBGetIvarObj(artVC, "_artworkView");
+    if (!artView) return;
+
+    CGRect pageBounds = artVC.view.bounds;
+    CGFloat W = pageBounds.size.width;
+    CGFloat H = pageBounds.size.height;
+    if (W < 150.0f || H < 300.0f) return;
+
+    CGRect ctrlInArt = CGRectZero;
+    BOOL shifted = NO;
+    UIViewController *ctrlVC = gYTSBActiveDBControlsVC;
+    if (ctrlVC && [ctrlVC isViewLoaded] && ctrlVC.view && !CGRectIsEmpty(gYTSBLastSafeCtrlFrame)) {
+        shifted = gYTSBLSCtrlShifted;
+        if (ctrlVC.view.window && artVC.view.window && ctrlVC.view.window == artVC.view.window) {
+            ctrlInArt = [ctrlVC.view convertRect:gYTSBLastSafeCtrlFrame toView:artVC.view];
+        } else {
+            ctrlInArt = gYTSBLastSafeCtrlFrame;
+        }
+    } else {
+        Class mCls = objc_getClass("SBFDashBoardViewMetrics");
+        if (mCls && [mCls respondsToSelector:@selector(suggestedFrameForMediaControlsForPageBounds:)]) {
+            CGRect origCtrl = [mCls suggestedFrameForMediaControlsForPageBounds:pageBounds];
+            CGRect fb = CGRectZero;
+            ctrlInArt = YTSBSafeLockControlsFrameForPageView(artVC.view, origCtrl, &shifted, &fb);
+        }
+    }
+
+    if (!shifted || CGRectIsEmpty(ctrlInArt)) {
+        if (artView.hidden) artView.hidden = NO;
+        NSValue *origVal = objc_getAssociatedObject(artVC, kYTSBOrigArtFrameKey);
+        if (origVal) {
+            CGRect origArt = [origVal CGRectValue];
+            if (!CGRectIsEmpty(origArt) && !CGRectEqualToRect(artView.frame, origArt)) {
+                artView.frame = origArt;
+                [artView layoutIfNeeded];
+            }
+        }
+        return;
+    }
+
+    CGFloat spaceBelow = H - CGRectGetMaxY(ctrlInArt) - 24.0f;
+    CGFloat spaceAbove = ctrlInArt.origin.y - 28.0f;
+    CGRect targetArt = CGRectZero;
+    BOOL hideArt = NO;
+
+    if (spaceBelow >= 240.0f) {
+        CGFloat side = MIN(361.0f, MIN(W - 40.0f, spaceBelow - 16.0f));
+        CGFloat ax = ctrlInArt.origin.x + (ctrlInArt.size.width - side) * 0.5f;
+        CGFloat ay = CGRectGetMaxY(ctrlInArt) + (spaceBelow - side) * 0.5f;
+        targetArt = CGRectMake(ax, ay, side, side);
+    } else if (spaceAbove >= 220.0f) {
+        CGFloat side = MIN(361.0f, MIN(W - 40.0f, spaceAbove - 16.0f));
+        CGFloat ax = ctrlInArt.origin.x + (ctrlInArt.size.width - side) * 0.5f;
+        CGFloat ay = 28.0f + (spaceAbove - side) * 0.5f;
+        targetArt = CGRectMake(ax, ay, side, side);
+    } else if (spaceBelow >= 140.0f || spaceAbove >= 140.0f) {
+        BOOL useAbove = (spaceAbove >= spaceBelow);
+        CGFloat avail = useAbove ? spaceAbove : spaceBelow;
+        CGFloat side = MIN(300.0f, MIN(W - 40.0f, avail - 12.0f));
+        CGFloat ax = ctrlInArt.origin.x + (ctrlInArt.size.width - side) * 0.5f;
+        CGFloat ay = useAbove ? (28.0f + (spaceAbove - side) * 0.5f) : (CGRectGetMaxY(ctrlInArt) + (spaceBelow - side) * 0.5f);
+        targetArt = CGRectMake(ax, ay, side, side);
+    } else {
+        hideArt = YES;
+    }
+
+    artView.hidden = hideArt;
+    if (!hideArt && !CGRectEqualToRect(artView.frame, targetArt)) {
+        artView.frame = targetArt;
+        [artView layoutIfNeeded];
+        if (!CGRectEqualToRect(gYTSBLastLoggedArtFrame, targetArt)) {
+            gYTSBLastLoggedArtFrame = targetArt;
+            YTSBLog(@"LS Art bounds=%.0fx%.0f art=(%.0f,%.0f,%.0f,%.0f) above=%.0f below=%.0f",
+                    W, H, targetArt.origin.x, targetArt.origin.y, targetArt.size.width, targetArt.size.height,
+                    spaceAbove, spaceBelow);
+        }
+    }
+}
+
+static void YTSBApplySafeControlsLayout(UIViewController *ctrlVC) {
+    if (!ctrlVC || ![ctrlVC isViewLoaded] || !ctrlVC.view) return;
+    UIViewController *inner = (UIViewController *)YTSBGetIvarObj(ctrlVC, "_mediaControlsViewController");
+    if (!inner || ![inner isViewLoaded] || !inner.view) return;
+
+    CGRect origCtrl = inner.view.frame;
+    if (CGRectIsEmpty(origCtrl)) return;
+
+    BOOL shifted = NO;
+    CGRect fixedBand = CGRectZero;
+    CGRect safeCtrl = YTSBSafeLockControlsFrameForPageView(ctrlVC.view, origCtrl, &shifted, &fixedBand);
+    gYTSBLastSafeCtrlFrame = safeCtrl;
+    gYTSBLSCtrlShifted = shifted;
+
+    if (shifted && !CGRectEqualToRect(inner.view.frame, safeCtrl)) {
+        inner.view.frame = safeCtrl;
+        [inner.view layoutIfNeeded];
+    }
+
+    if (!CGRectEqualToRect(gYTSBLastLoggedCtrlFrame, safeCtrl)) {
+        gYTSBLastLoggedCtrlFrame = safeCtrl;
+        YTSBLog(@"LS Controls bounds=%.0fx%.0f win=%d orig=(%.0f,%.0f,%.0f,%.0f) safe=(%.0f,%.0f,%.0f,%.0f) fixedBand=(%.0f,%.0f,%.0f,%.0f) shifted=%d dz=%d",
+                ctrlVC.view.bounds.size.width, ctrlVC.view.bounds.size.height,
+                ctrlVC.view.window != nil,
+                origCtrl.origin.x, origCtrl.origin.y, origCtrl.size.width, origCtrl.size.height,
+                safeCtrl.origin.x, safeCtrl.origin.y, safeCtrl.size.width, safeCtrl.size.height,
+                fixedBand.origin.x, fixedBand.origin.y, fixedBand.size.width, fixedBand.size.height,
+                shifted, YTSBDeadZonesIntersectsFixedRect(fixedBand));
+    }
+
+    if (gYTSBActiveDBArtworkVC) {
+        YTSBApplySafeArtworkLayout(gYTSBActiveDBArtworkVC);
+    }
+}
+
+static void YTSBTriggerLockMediaRelayout(void) {
+    UIViewController *cVC = gYTSBActiveDBControlsVC;
+    if (cVC && [cVC respondsToSelector:@selector(_layoutMediaControls)]) {
+        [cVC _layoutMediaControls];
+    }
+    UIViewController *aVC = gYTSBActiveDBArtworkVC;
+    if (aVC) {
+        YTSBApplySafeArtworkLayout(aVC);
     }
 }
 
@@ -994,23 +1193,6 @@ static YTSBMediaHostView *YTSBEnsureHostOnNCVC(UIViewController *vc) {
         objc_setAssociatedObject(vc, kYTSBNCHostKey, host, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     gYTSBActiveNCHost = host;
-    if (host.superview != vc.view) {
-        host.frame = vc.view.bounds;
-        [vc.view addSubview:host];
-    }
-    [vc.view bringSubviewToFront:host];
-    [host updateSafeCardFrame];
-    return host;
-}
-
-static YTSBMediaHostView *YTSBEnsureHostOnLockMainVC(UIViewController *vc) {
-    if (!vc || ![vc isViewLoaded] || !vc.view) return nil;
-    YTSBMediaHostView *host = objc_getAssociatedObject(vc, kYTSBLSHostKey);
-    if (!host) {
-        host = [[YTSBMediaHostView alloc] initWithFrame:vc.view.bounds forLockScreen:YES];
-        objc_setAssociatedObject(vc, kYTSBLSHostKey, host, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    gYTSBActiveLSHost = host;
     if (host.superview != vc.view) {
         host.frame = vc.view.bounds;
         [vc.view addSubview:host];
@@ -1058,99 +1240,61 @@ static void hook_ncvc_viewDidDisappear(id self, SEL _cmd, BOOL animated) {
     }
 }
 
-// Lock Screen (SBDashBoardMainPageContentViewController & SBDashBoardViewController) hooks
-static void (*orig_dbMain_viewDidLoad)(id, SEL) = NULL;
-static void hook_dbMain_viewDidLoad(id self, SEL _cmd) {
-    if (orig_dbMain_viewDidLoad) orig_dbMain_viewDidLoad(self, _cmd);
-    YTSBMediaHostView *host = YTSBEnsureHostOnLockMainVC((UIViewController *)self);
-    [host.cardView refreshState];
-    YTSBSyncLockScreenHostVisibility(host);
+// Native Lock Screen media controls & artwork dead-zone relocation hooks (direct class methods only)
+static void (*orig_dbMediaCtrl_layoutMedia)(id, SEL) = NULL;
+static void hook_dbMediaCtrl_layoutMedia(id self, SEL _cmd) {
+    if (orig_dbMediaCtrl_layoutMedia) orig_dbMediaCtrl_layoutMedia(self, _cmd);
+    UIViewController *vc = (UIViewController *)self;
+    gYTSBActiveDBControlsVC = vc;
+    YTSBApplySafeControlsLayout(vc);
+    if (vc && [vc isViewLoaded] && vc.view && !vc.view.window) {
+        __weak UIViewController *weakVC = vc;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIViewController *sVC = weakVC;
+            if (sVC && [sVC respondsToSelector:@selector(_layoutMediaControls)]) {
+                [sVC _layoutMediaControls];
+            }
+        });
+    }
+}
+
+static void (*orig_dbArt_updateForPres)(id, SEL, id) = NULL;
+static void hook_dbArt_updateForPres(id self, SEL _cmd, id presentation) {
+    if (orig_dbArt_updateForPres) orig_dbArt_updateForPres(self, _cmd, presentation);
+    UIViewController *vc = (UIViewController *)self;
+    gYTSBActiveDBArtworkVC = vc;
+    UIView *artView = (UIView *)YTSBGetIvarObj(vc, "_artworkView");
+    if (artView) {
+        objc_setAssociatedObject(vc, kYTSBOrigArtFrameKey, [NSValue valueWithCGRect:artView.frame], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    YTSBApplySafeArtworkLayout(vc);
 }
 
 static void (*orig_dbMain_viewWillAppear)(id, SEL, BOOL) = NULL;
 static void hook_dbMain_viewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_dbMain_viewWillAppear) orig_dbMain_viewWillAppear(self, _cmd, animated);
-    YTSBMediaHostView *host = YTSBEnsureHostOnLockMainVC((UIViewController *)self);
-    [host.cardView refreshState];
-    YTSBSyncLockScreenHostVisibility(host);
-
-    NSTimer *oldT = objc_getAssociatedObject(self, kYTSBLSTimerKey);
-    if (oldT) [oldT invalidate];
-    if (host && host.cardView) {
-        YTSBWeakTimerTarget *wt = [[YTSBWeakTimerTarget alloc] init];
-        wt.card = host.cardView;
-        __weak YTSBMediaHostView *weakH = host;
-        wt.onTickBlock = ^{
-            YTSBMediaHostView *sh = weakH;
-            if (sh) YTSBSyncLockScreenHostVisibility(sh);
-        };
-        NSTimer *t = [NSTimer scheduledTimerWithTimeInterval:1.0
-                                                      target:wt
-                                                    selector:@selector(onTick:)
-                                                    userInfo:nil
-                                                     repeats:YES];
-        objc_setAssociatedObject(self, kYTSBLSTimerKey, t, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
+    YTSBTriggerLockMediaRelayout();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        YTSBTriggerLockMediaRelayout();
+    });
 }
 
-static void (*orig_dbMain_viewDidLayout)(id, SEL) = NULL;
-static void hook_dbMain_viewDidLayout(id self, SEL _cmd) {
-    if (orig_dbMain_viewDidLayout) orig_dbMain_viewDidLayout(self, _cmd);
-    YTSBMediaHostView *host = objc_getAssociatedObject(self, kYTSBLSHostKey);
-    if (host) {
-        if (host.superview && host.superview == ((UIViewController *)self).view) {
-            host.frame = ((UIViewController *)self).view.bounds;
-        }
-        [host updateSafeCardFrame];
-        YTSBSyncLockScreenHostVisibility(host);
-    }
-}
-
-static void (*orig_dbMain_viewDidDisappear)(id, SEL, BOOL) = NULL;
-static void hook_dbMain_viewDidDisappear(id self, SEL _cmd, BOOL animated) {
-    if (orig_dbMain_viewDidDisappear) orig_dbMain_viewDidDisappear(self, _cmd, animated);
-    NSTimer *oldT = objc_getAssociatedObject(self, kYTSBLSTimerKey);
-    if (oldT) {
-        [oldT invalidate];
-        objc_setAssociatedObject(self, kYTSBLSTimerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-}
-
-static void (*orig_dbMain_nowPlayingChanged)(id, SEL, id, int) = NULL;
-static void hook_dbMain_nowPlayingChanged(id self, SEL _cmd, id ctrl, int state) {
-    if (orig_dbMain_nowPlayingChanged) orig_dbMain_nowPlayingChanged(self, _cmd, ctrl, state);
-    YTSBMediaHostView *host = YTSBEnsureHostOnLockMainVC((UIViewController *)self);
-    [host.cardView refreshState];
-    YTSBSyncLockScreenHostVisibility(host);
+static void (*orig_dbMain_viewDidAppear)(id, SEL, BOOL) = NULL;
+static void hook_dbMain_viewDidAppear(id self, SEL _cmd, BOOL animated) {
+    if (orig_dbMain_viewDidAppear) orig_dbMain_viewDidAppear(self, _cmd, animated);
+    YTSBTriggerLockMediaRelayout();
 }
 
 static void (*orig_dbMain_updateMediaVis)(id, SEL) = NULL;
 static void hook_dbMain_updateMediaVis(id self, SEL _cmd) {
     if (orig_dbMain_updateMediaVis) orig_dbMain_updateMediaVis(self, _cmd);
-    YTSBMediaHostView *host = objc_getAssociatedObject(self, kYTSBLSHostKey);
-    if (host) {
-        [host.cardView refreshState];
-        YTSBSyncLockScreenHostVisibility(host);
-    }
-}
-
-static void (*orig_db_setPassVisible)(id, SEL, BOOL, BOOL, id) = NULL;
-static void hook_db_setPassVisible(id self, SEL _cmd, BOOL visible, BOOL animated, id completion) {
-    gYTSBLSPasscodeVisible = visible;
-    if (orig_db_setPassVisible) orig_db_setPassVisible(self, _cmd, visible, animated, completion);
-    YTSBMediaHostView *h = gYTSBActiveLSHost;
-    if (h) YTSBSyncLockScreenHostVisibility(h);
+    YTSBTriggerLockMediaRelayout();
 }
 
 static void (*orig_db_displayWillTurnOn)(id, SEL, id) = NULL;
 static void hook_db_displayWillTurnOn(id self, SEL _cmd, id note) {
     if (orig_db_displayWillTurnOn) orig_db_displayWillTurnOn(self, _cmd, note);
-    YTSBMediaHostView *h = gYTSBActiveLSHost;
-    if (h) {
-        [h.cardView refreshState];
-        [h updateSafeCardFrame];
-        YTSBSyncLockScreenHostVisibility(h);
-    }
+    YTSBTriggerLockMediaRelayout();
 }
 
 __attribute__((constructor))
@@ -1167,28 +1311,37 @@ static void YTSpringBoardMediaInit(void) {
             YTSBLog(@"WARN: SBNotificationCenterViewController not found");
         }
 
+        Class dbMediaCtrl = objc_getClass("SBDashBoardMediaControlsViewController");
+        if (dbMediaCtrl) {
+            if (class_getInstanceMethod(dbMediaCtrl, @selector(_layoutMediaControls))) {
+                MSHookMessageEx(dbMediaCtrl, @selector(_layoutMediaControls), (IMP)hook_dbMediaCtrl_layoutMedia, (IMP *)&orig_dbMediaCtrl_layoutMedia);
+            }
+            YTSBLog(@"Hooked SBDashBoardMediaControlsViewController dead-zone layout");
+        } else {
+            YTSBLog(@"WARN: SBDashBoardMediaControlsViewController not found");
+        }
+
+        Class dbArt = objc_getClass("SBDashBoardMediaArtworkViewController");
+        if (dbArt) {
+            if (class_getInstanceMethod(dbArt, @selector(updateForPresentation:))) {
+                MSHookMessageEx(dbArt, @selector(updateForPresentation:), (IMP)hook_dbArt_updateForPres, (IMP *)&orig_dbArt_updateForPres);
+            }
+            YTSBLog(@"Hooked SBDashBoardMediaArtworkViewController safe layout");
+        } else {
+            YTSBLog(@"WARN: SBDashBoardMediaArtworkViewController not found");
+        }
+
         Class dbMain = objc_getClass("SBDashBoardMainPageContentViewController");
         if (dbMain) {
-            MSHookMessageEx(dbMain, @selector(viewDidLoad), (IMP)hook_dbMain_viewDidLoad, (IMP *)&orig_dbMain_viewDidLoad);
             MSHookMessageEx(dbMain, @selector(viewWillAppear:), (IMP)hook_dbMain_viewWillAppear, (IMP *)&orig_dbMain_viewWillAppear);
-            MSHookMessageEx(dbMain, @selector(viewDidLayoutSubviews), (IMP)hook_dbMain_viewDidLayout, (IMP *)&orig_dbMain_viewDidLayout);
-            MSHookMessageEx(dbMain, @selector(viewDidDisappear:), (IMP)hook_dbMain_viewDidDisappear, (IMP *)&orig_dbMain_viewDidDisappear);
-            if (class_getInstanceMethod(dbMain, @selector(nowPlayingController:didChangeToState:))) {
-                MSHookMessageEx(dbMain, @selector(nowPlayingController:didChangeToState:), (IMP)hook_dbMain_nowPlayingChanged, (IMP *)&orig_dbMain_nowPlayingChanged);
-            }
+            MSHookMessageEx(dbMain, @selector(viewDidAppear:), (IMP)hook_dbMain_viewDidAppear, (IMP *)&orig_dbMain_viewDidAppear);
             if (class_getInstanceMethod(dbMain, @selector(_updateMediaControlsVisibility))) {
                 MSHookMessageEx(dbMain, @selector(_updateMediaControlsVisibility), (IMP)hook_dbMain_updateMediaVis, (IMP *)&orig_dbMain_updateMediaVis);
             }
-            YTSBLog(@"Hooked SBDashBoardMainPageContentViewController Lock Screen media card");
-        } else {
-            YTSBLog(@"WARN: SBDashBoardMainPageContentViewController not found");
         }
 
         Class db = objc_getClass("SBDashBoardViewController");
         if (db) {
-            if (class_getInstanceMethod(db, @selector(setPasscodeLockVisible:animated:completion:))) {
-                MSHookMessageEx(db, @selector(setPasscodeLockVisible:animated:completion:), (IMP)hook_db_setPassVisible, (IMP *)&orig_db_setPassVisible);
-            }
             if (class_getInstanceMethod(db, @selector(_displayWillTurnOnWhileOnDashBoard:))) {
                 MSHookMessageEx(db, @selector(_displayWillTurnOnWhileOnDashBoard:), (IMP)hook_db_displayWillTurnOn, (IMP *)&orig_db_displayWillTurnOn);
             }
@@ -1207,13 +1360,14 @@ static void YTSpringBoardMediaInit(void) {
                 if (ncH && ncH.window && ncH.cardView) {
                     [ncH.cardView refreshState];
                 }
-                YTSBMediaHostView *lsH = gYTSBActiveLSHost;
-                if (lsH && lsH.cardView) {
-                    [lsH.cardView refreshState];
-                    YTSBSyncLockScreenHostVisibility(lsH);
-                }
             }];
         }
+        [dc addObserverForName:UIApplicationDidChangeStatusBarOrientationNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+            (void)note;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                YTSBTriggerLockMediaRelayout();
+            });
+        }];
         for (NSString *vName in @[
             @"SBMediaVolumeChangedNotification",
             @"AVSystemController_SystemVolumeDidChangeNotification",
@@ -1222,8 +1376,6 @@ static void YTSpringBoardMediaInit(void) {
                 (void)note;
                 YTSBMediaHostView *ncH = gYTSBActiveNCHost;
                 if (ncH && ncH.window && ncH.cardView) [ncH.cardView syncVolumeUI];
-                YTSBMediaHostView *lsH = gYTSBActiveLSHost;
-                if (lsH && lsH.window && lsH.cardView) [lsH.cardView syncVolumeUI];
             }];
         }
     }

@@ -62,13 +62,13 @@ PACKAGES_META = [
     {
         "id": "com.luongvu92.ytvoicefix",
         "name": "YouTube Legacy All-in-One Fix",
-        "version": "1.0.11",
+        "version": "1.0.12",
         "section": "Tweaks",
         "depends": "mobilesubstrate, firmware (>= 9.0)",
-        "short_desc": "Vá tìm kiếm giọng nói, cứu video lỗi, giữ tiếng khi khóa/fullscreen, thêm nút phát inline & thẻ điều khiển Màn hình khóa an toàn ngoài vùng liệt.",
+        "short_desc": "Vá tìm kiếm giọng nói, cứu video lỗi, giữ tiếng khi khóa/fullscreen, thêm nút phát inline & Màn hình khóa/Trung tâm thông báo an toàn ngoài vùng liệt.",
         "highlights": [
+            "Sửa triệt để Màn hình khóa (bấm Home 1 lần): bỏ thẻ thông báo đè lên trình phát gốc và tự động dời cụm điều khiển + ảnh bìa Màn hình khóa ra hoàn toàn ngoài vùng liệt cảm ứng TouchDeadZone ở mọi hướng xoay; vẫn giữ nguyên thẻ điều khiển nhạc YTSpringBoardMedia (-10s/tua/+10s, Phát-Tạm dừng, Bài trước/Sau, Mở YT, âm lượng) khi vuốt từ Trung tâm thông báo xuống.",
             "Sửa triệt để lỗi văng app & không phát được video khi đăng nhập Google (vá setAuthentication: trên YTStream/MLRemoteStream, tự khởi động TRPOTokenSolver giải mã tham số n/cipher + kèm cookie phiên), đồng thời giữ nguyên giao diện & danh mục Karaoke khi đã đăng nhập.",
-            "Thêm thẻ điều khiển nhạc YTSpringBoardMedia trực tiếp trên cả Màn hình khóa (tắt màn bấm Home 1 lần) và Trung tâm thông báo, kèm nút -10s / thanh tua / +10s, nút Phát-Tạm dừng, Bài trước/Sau, Mở YT và tăng/giảm âm lượng — tự động đặt hoàn toàn ngoài vùng liệt cảm ứng TouchDeadZone ở mọi hướng xoay và tự ẩn khi nhập mật mã.",
             "Thêm bộ nút Bài trước (|<<) / Phát-Tạm dừng / Bài tiếp (>>|) ngay trong trình phát YouTube thường (chưa phóng toàn màn hình) khi mới mở video, tự né vùng liệt cảm ứng.",
             "Sửa mất tiếng khi chuyển Fullscreen rồi tắt màn hình / khóa máy, giữ audio tiếp tục phát liên tục khi kéo thanh tua (scrubber) cả trong app lẫn trên Màn hình khóa, và giữ trạng thái MPNowPlayingInfoCenter chính xác.",
             "Tự động chuyển sang bài tiếp theo khi hết video đơn (Tìm kiếm / Trang chủ / Đề xuất) kể cả khi tắt màn hình/chạy nền hoặc danh sách phát lỗi, giữ nguyên Fullscreen và tự bỏ qua video hỏng.",
