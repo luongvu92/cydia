@@ -7,9 +7,10 @@ Kho lưu trữ Cydia/APT mã nguồn mở dành cho các thiết bị jailbreak 
 
 ## Danh sách tweak & bản vá
 
-### YouTube Legacy All-in-One Fix (`com.luongvu92.ytvoicefix` v1.0.10)
+### YouTube Legacy All-in-One Fix (`com.luongvu92.ytvoicefix` v1.0.11)
 Vá tìm kiếm giọng nói, cứu video lỗi, giữ tiếng khi khóa/fullscreen, thêm nút phát inline & thẻ điều khiển Màn hình khóa an toàn ngoài vùng liệt.
 
+- Sửa triệt để lỗi văng app & không phát được video khi đăng nhập Google (vá setAuthentication: trên YTStream/MLRemoteStream, tự khởi động TRPOTokenSolver giải mã tham số n/cipher + kèm cookie phiên), đồng thời giữ nguyên giao diện & danh mục Karaoke khi đã đăng nhập.
 - Thêm thẻ điều khiển nhạc YTSpringBoardMedia trực tiếp trên cả Màn hình khóa (tắt màn bấm Home 1 lần) và Trung tâm thông báo, kèm nút -10s / thanh tua / +10s, nút Phát-Tạm dừng, Bài trước/Sau, Mở YT và tăng/giảm âm lượng — tự động đặt hoàn toàn ngoài vùng liệt cảm ứng TouchDeadZone ở mọi hướng xoay và tự ẩn khi nhập mật mã.
 - Thêm bộ nút Bài trước (|<<) / Phát-Tạm dừng / Bài tiếp (>>|) ngay trong trình phát YouTube thường (chưa phóng toàn màn hình) khi mới mở video, tự né vùng liệt cảm ứng.
 - Sửa mất tiếng khi chuyển Fullscreen rồi tắt màn hình / khóa máy, giữ audio tiếp tục phát liên tục khi kéo thanh tua (scrubber) cả trong app lẫn trên Màn hình khóa, và giữ trạng thái MPNowPlayingInfoCenter chính xác.

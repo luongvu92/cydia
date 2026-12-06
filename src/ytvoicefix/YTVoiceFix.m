@@ -1660,7 +1660,9 @@ static NSDictionary *YTVFetchPlayerJSONWithAuthEx(NSString *videoId, NSDictionar
     req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
     if (!req.HTTPBody) return nil;
 
-    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    NSURLSessionConfiguration *cfg = authObj
+        ? [NSURLSessionConfiguration defaultSessionConfiguration]
+        : [NSURLSessionConfiguration ephemeralSessionConfiguration];
     cfg.timeoutIntervalForRequest = 5.0;
     cfg.timeoutIntervalForResource = 7.0;
     NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
@@ -2174,11 +2176,64 @@ static id hook_translateJSON(id self, SEL _cmd, id json, NSError * __autoreleasi
     id signedInAuth = YTVCurrentSignedInAuth();
     id trSolver = nil;
     if (signedInAuth) {
-        id gds = nil;
-        @synchronized (gYTVPlayerLock) { gds = gYTVLastGDataService; }
-        if (gds && [gds respondsToSelector:@selector(deviceAuthorizer)]) {
-            id da = [gds deviceAuthorizer];
-            if (da && [da respondsToSelector:@selector(challengeSolver)]) trSolver = [da challengeSolver];
+        Class solverCls = NSClassFromString(@"TRPOTokenSolver");
+        SEL sharedSel = sel_registerName("sharedInstance");
+        if (solverCls && [solverCls respondsToSelector:sharedSel]) {
+            trSolver = ((id (*)(id, SEL))objc_msgSend)(solverCls, sharedSel);
+        }
+        if (!trSolver) {
+            id gds = nil;
+            @synchronized (gYTVPlayerLock) { gds = gYTVLastGDataService; }
+            if (gds) {
+                SEL daSel = sel_registerName("deviceAuthorizer");
+                id da = [gds respondsToSelector:daSel] ? ((id (*)(id, SEL))objc_msgSend)(gds, daSel) : nil;
+                if (!da) {
+                    Ivar iv = class_getInstanceVariable(object_getClass(gds), "_deviceAuthorizer");
+                    if (iv) da = object_getIvar(gds, iv);
+                }
+                SEL csSel = sel_registerName("challengeSolver");
+                if (da && [da respondsToSelector:csSel]) {
+                    trSolver = ((id (*)(id, SEL))objc_msgSend)(da, csSel);
+                }
+            }
+        }
+        if (trSolver) {
+            SEL wvSel = sel_registerName("isWebViewReady");
+            SEL nsigSel = sel_registerName("nsigJS");
+            SEL setupNsigSel = sel_registerName("setupNSig");
+            SEL initWvSel = sel_registerName("initWebViewWithCallback:");
+            BOOL wvReady = [trSolver respondsToSelector:wvSel] && ((BOOL (*)(id, SEL))objc_msgSend)(trSolver, wvSel);
+            id nsigJs = [trSolver respondsToSelector:nsigSel] ? ((id (*)(id, SEL))objc_msgSend)(trSolver, nsigSel) : nil;
+            if (!wvReady || !nsigJs) {
+                static NSTimeInterval sLastWarmupReq = 0;
+                NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+                if (now - sLastWarmupReq > 1.5) {
+                    sLastWarmupReq = now;
+                    id solverRef = trSolver;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        UIWindow *kw = [UIApplication sharedApplication].keyWindow;
+                        if (kw && [solverRef respondsToSelector:initWvSel] &&
+                            !([solverRef respondsToSelector:wvSel] && ((BOOL (*)(id, SEL))objc_msgSend)(solverRef, wvSel))) {
+                            void (^noopCb)(void) = ^{};
+                            ((void (*)(id, SEL, id))objc_msgSend)(solverRef, initWvSel, noopCb);
+                        }
+                        if ([solverRef respondsToSelector:setupNsigSel] &&
+                            !([solverRef respondsToSelector:nsigSel] && ((id (*)(id, SEL))objc_msgSend)(solverRef, nsigSel) != nil)) {
+                            ((void (*)(id, SEL))objc_msgSend)(solverRef, setupNsigSel);
+                        }
+                    });
+                }
+                if (![NSThread isMainThread]) {
+                    for (int w = 0; w < 70; w++) {
+                        wvReady = [trSolver respondsToSelector:wvSel] && ((BOOL (*)(id, SEL))objc_msgSend)(trSolver, wvSel);
+                        nsigJs = [trSolver respondsToSelector:nsigSel] ? ((id (*)(id, SEL))objc_msgSend)(trSolver, nsigSel) : nil;
+                        if (wvReady && nsigJs) break;
+                        [NSThread sleepForTimeInterval:0.05];
+                    }
+                }
+                YTVLog(@"Solver warmup: solver=%@ wvReady=%d nsigLen=%u",
+                       trSolver, (int)wvReady, (unsigned)([nsigJs isKindOfClass:[NSString class]] ? [(NSString *)nsigJs length] : 0));
+            }
         }
     }
     if (isLoginReq && signedInAuth) {
@@ -2319,23 +2374,45 @@ static id hook_translateJSON(id self, SEL _cmd, id json, NSError * __autoreleasi
             YTVLog(@"Rescue cand vid=%@ via %@ -> nil JSON", vid, label);
             continue;
         }
-        if (candSolver && [candSolver respondsToSelector:@selector(decipherUrl:signatureCipher:)]) {
+        SEL wvSel2 = sel_registerName("isWebViewReady");
+        SEL nsigSel2 = sel_registerName("nsigJS");
+        BOOL solverReady = (candSolver != nil &&
+            [candSolver respondsToSelector:@selector(decipherUrl:signatureCipher:)] &&
+            (!([candSolver respondsToSelector:wvSel2]) || ((BOOL (*)(id, SEL))objc_msgSend)(candSolver, wvSel2)) &&
+            (!([candSolver respondsToSelector:nsigSel2]) || ((id (*)(id, SEL))objc_msgSend)(candSolver, nsigSel2) != nil));
+        if (solverReady) {
             NSDictionary *csd = cand[@"streamingData"];
             if ([csd isKindOfClass:[NSDictionary class]]) {
                 NSMutableDictionary *mutCand = [cand mutableCopy];
                 NSMutableDictionary *mutSd = [csd mutableCopy];
+                NSString *hlsUrl = mutSd[@"hlsManifestUrl"];
+                if ([hlsUrl isKindOfClass:[NSString class]] && [hlsUrl length] > 0) {
+                    NSString *decHls = [candSolver decipherUrl:hlsUrl signatureCipher:nil];
+                    if ([decHls isKindOfClass:[NSString class]] && [decHls length] > 0) {
+                        mutSd[@"hlsManifestUrl"] = decHls;
+                    }
+                }
                 for (NSString *arrKey in @[@"formats", @"adaptiveFormats"]) {
                     NSArray *arr = mutSd[arrKey];
                     if ([arr isKindOfClass:[NSArray class]]) {
                         NSMutableArray *mutArr = [NSMutableArray arrayWithCapacity:[arr count]];
                         for (id it in arr) {
-                            if ([it isKindOfClass:[NSDictionary class]] && !it[@"url"] && [it[@"signatureCipher"] isKindOfClass:[NSString class]]) {
-                                NSString *dec = [candSolver decipherUrl:nil signatureCipher:it[@"signatureCipher"]];
-                                if ([dec isKindOfClass:[NSString class]] && [dec length] > 0) {
-                                    NSMutableDictionary *mit = [it mutableCopy];
-                                    mit[@"url"] = dec;
-                                    [mutArr addObject:mit];
-                                    continue;
+                            if ([it isKindOfClass:[NSDictionary class]]) {
+                                NSString *rawUrl = [it[@"url"] isKindOfClass:[NSString class]] ? it[@"url"] : nil;
+                                NSString *cipher = [it[@"signatureCipher"] isKindOfClass:[NSString class]] ? it[@"signatureCipher"] : nil;
+                                if (rawUrl || cipher) {
+                                    NSString *dec = [candSolver decipherUrl:rawUrl signatureCipher:cipher];
+                                    if ([dec isKindOfClass:[NSString class]] && [dec length] > 0) {
+                                        if (!rawUrl || ![dec isEqualToString:rawUrl]) {
+                                            YTVLog(@"Deciphered %@ itag=%@ (hadUrl=%d cipher=%d len=%u->%u)",
+                                                   arrKey, it[@"itag"], (int)(rawUrl != nil), (int)(cipher != nil),
+                                                   (unsigned)(rawUrl ? [rawUrl length] : 0), (unsigned)[dec length]);
+                                        }
+                                        NSMutableDictionary *mit = [it mutableCopy];
+                                        mit[@"url"] = dec;
+                                        [mutArr addObject:mit];
+                                        continue;
+                                    }
                                 }
                             }
                             [mutArr addObject:it];
@@ -5530,8 +5607,248 @@ static void hook_mlPlayer_rateDidChange(id self, SEL _cmd) {
     });
 }
 
+// --- Signed-In Safety & Karaoke UI Preservation (1.0.11) ---
+static NSTimeInterval gYTVManualWhatToWatchTs = 0;
+
+static void ytv_noopSetAuthentication(id self, SEL _cmd, id auth) {
+    (void)self; (void)_cmd; (void)auth;
+}
+
+static void YTVEnsureStreamSetAuthenticationSafe(void) {
+    SEL sel = @selector(setAuthentication:);
+    const char *names[] = { "YTStream", "MLRemoteStream" };
+    for (int i = 0; i < 2; i++) {
+        Class cls = objc_getClass(names[i]);
+        if (cls && !class_respondsToSelector(cls, sel)) {
+            BOOL added = class_addMethod(cls, sel, (IMP)ytv_noopSetAuthentication, "v@:@");
+            YTVLog(@"Added safe setAuthentication: on %s -> %d", names[i], (int)added);
+        }
+    }
+}
+
+static BOOL YTVHasKaraokePreset(void) {
+    static BOOL sChecked = NO;
+    static BOOL sHasKaraoke = NO;
+    static NSTimeInterval sLastCheck = 0;
+    NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (!sChecked || (now - sLastCheck > 3.0)) {
+        sLastCheck = now;
+        sChecked = YES;
+        NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:
+            @"/var/mobile/Library/Preferences/dev.preloading.tubereplacer.preferences.plist"];
+        id trend = [prefs isKindOfClass:[NSDictionary class]] ? prefs[@"TrendingBrowseId"] : nil;
+        sHasKaraoke = ([trend isKindOfClass:[NSString class]] && [(NSString *)trend length] > 0);
+    }
+    return sHasKaraoke;
+}
+
+static id YTVGetIvarObj(id obj, const char *ivarName) {
+    if (!obj || !ivarName) return nil;
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
+    return iv ? object_getIvar(obj, iv) : nil;
+}
+
+static void (*orig_naviPad_showHome)(id, SEL) = NULL;
+static void hook_naviPad_showHome(id self, SEL _cmd) {
+    if (YTVHasKaraokePreset()) {
+        id gc = YTVGetIvarObj(self, "_guideController");
+        SEL spSel = @selector(selectPopular);
+        if (gc && [gc respondsToSelector:spSel]) {
+            ((void (*)(id, SEL))objc_msgSend)(gc, spSel);
+            return;
+        }
+    }
+    if (orig_naviPad_showHome) orig_naviPad_showHome(self, _cmd);
+}
+
+static void (*orig_naviPhone_showHome)(id, SEL) = NULL;
+static void hook_naviPhone_showHome(id self, SEL _cmd) {
+    if (YTVHasKaraokePreset()) {
+        id gvc = YTVGetIvarObj(self, "_guideViewController");
+        SEL gcSel = @selector(guideController);
+        id gc = (gvc && [gvc respondsToSelector:gcSel]) ? ((id (*)(id, SEL))objc_msgSend)(gvc, gcSel) : nil;
+        SEL spSel = @selector(selectPopular);
+        if (gc && [gc respondsToSelector:spSel]) {
+            ((void (*)(id, SEL))objc_msgSend)(gc, spSel);
+            return;
+        }
+    }
+    if (orig_naviPhone_showHome) orig_naviPhone_showHome(self, _cmd);
+}
+
+static void (*orig_guide_selectWhatToWatch)(id, SEL) = NULL;
+static void hook_guide_selectWhatToWatch(id self, SEL _cmd) {
+    if (YTVHasKaraokePreset() && (CFAbsoluteTimeGetCurrent() - gYTVManualWhatToWatchTs > 1.5)) {
+        SEL spSel = @selector(selectPopular);
+        if ([self respondsToSelector:spSel]) {
+            ((void (*)(id, SEL))objc_msgSend)(self, spSel);
+            return;
+        }
+    }
+    gYTVManualWhatToWatchTs = 0;
+    if (orig_guide_selectWhatToWatch) orig_guide_selectWhatToWatch(self, _cmd);
+}
+
+static void (*orig_guideFeed_didSelectWTW)(id, SEL) = NULL;
+static void hook_guideFeed_didSelectWTW(id self, SEL _cmd) {
+    gYTVManualWhatToWatchTs = CFAbsoluteTimeGetCurrent();
+    if (orig_guideFeed_didSelectWTW) orig_guideFeed_didSelectWTW(self, _cmd);
+}
+
+static void (*orig_guideFeed_addCategories)(id, SEL) = NULL;
+static void hook_guideFeed_addCategories(id self, SEL _cmd) {
+    SEL ccSel = @selector(categoriesCount);
+    if ([self respondsToSelector:ccSel]) {
+        NSUInteger cc = ((NSUInteger (*)(id, SEL))objc_msgSend)(self, ccSel);
+        if (cc > 0) return;
+    }
+    if (orig_guideFeed_addCategories) orig_guideFeed_addCategories(self, _cmd);
+}
+
+static void YTVEnsureGuideFeedCategories(id feedCtrl) {
+    if (!feedCtrl || !YTVHasKaraokePreset()) return;
+    SEL ccSel = @selector(categoriesCount);
+    SEL addSel = @selector(addCategories);
+    if ([feedCtrl respondsToSelector:ccSel] && [feedCtrl respondsToSelector:addSel]) {
+        if (((NSUInteger (*)(id, SEL))objc_msgSend)(feedCtrl, ccSel) == 0) {
+            ((void (*)(id, SEL))objc_msgSend)(feedCtrl, addSel);
+        }
+    }
+}
+
+static void (*orig_guideFeed_updateViews)(id, SEL, id) = NULL;
+static void hook_guideFeed_updateViews(id self, SEL _cmd, id arg) {
+    if (orig_guideFeed_updateViews) orig_guideFeed_updateViews(self, _cmd, arg);
+    YTVEnsureGuideFeedCategories(self);
+}
+
+static void (*orig_guideFeed_handleEntries)(id, SEL, id) = NULL;
+static void hook_guideFeed_handleEntries(id self, SEL _cmd, id entries) {
+    if (orig_guideFeed_handleEntries) orig_guideFeed_handleEntries(self, _cmd, entries);
+    YTVEnsureGuideFeedCategories(self);
+}
+
+static void (*orig_guideFeed_authDidChange)(id, SEL, id) = NULL;
+static void hook_guideFeed_authDidChange(id self, SEL _cmd, id auth) {
+    if (orig_guideFeed_authDidChange) orig_guideFeed_authDidChange(self, _cmd, auth);
+    YTVEnsureGuideFeedCategories(self);
+}
+
+static void YTVWarmupSolverOnMainAsync(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        Class solverCls = NSClassFromString(@"TRPOTokenSolver");
+        SEL sharedSel = sel_registerName("sharedInstance");
+        if (!solverCls || ![solverCls respondsToSelector:sharedSel]) return;
+        id solver = ((id (*)(id, SEL))objc_msgSend)(solverCls, sharedSel);
+        if (!solver) return;
+        SEL wvSel = sel_registerName("isWebViewReady");
+        SEL initWvSel = sel_registerName("initWebViewWithCallback:");
+        SEL nsigSel = sel_registerName("nsigJS");
+        SEL setupNsigSel = sel_registerName("setupNSig");
+        UIWindow *kw = [UIApplication sharedApplication].keyWindow;
+        if (kw && [solver respondsToSelector:initWvSel] &&
+            !([solver respondsToSelector:wvSel] && ((BOOL (*)(id, SEL))objc_msgSend)(solver, wvSel))) {
+            void (^noopCb)(void) = ^{};
+            ((void (*)(id, SEL, id))objc_msgSend)(solver, initWvSel, noopCb);
+        }
+        if ([solver respondsToSelector:setupNsigSel] &&
+            !([solver respondsToSelector:nsigSel] && ((id (*)(id, SEL))objc_msgSend)(solver, nsigSel) != nil)) {
+            ((void (*)(id, SEL))objc_msgSend)(solver, setupNsigSel);
+        }
+    });
+}
+
+static void YTVHookClassMethodSafe(Class cls, SEL sel, IMP hookImp, IMP *outOrig) {
+    if (!cls || !sel || !hookImp || !outOrig) return;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    IMP cur = method_getImplementation(m);
+    if (cur == hookImp) return;
+    *outOrig = method_setImplementation(m, hookImp);
+}
+
+static void YTVInstallSignedInAndKaraokeHooks(void) {
+    YTVEnsureStreamSetAuthenticationSafe();
+    YTVHookClassMethodSafe(objc_getClass("YTNavigation_iPad"), @selector(showHome),
+                           (IMP)hook_naviPad_showHome, (IMP *)&orig_naviPad_showHome);
+    YTVHookClassMethodSafe(objc_getClass("YTNavigation_iPhone"), @selector(showHome),
+                           (IMP)hook_naviPhone_showHome, (IMP *)&orig_naviPhone_showHome);
+    YTVHookClassMethodSafe(objc_getClass("YTGuideController"), @selector(selectWhatToWatch),
+                           (IMP)hook_guide_selectWhatToWatch, (IMP *)&orig_guide_selectWhatToWatch);
+    Class gf = objc_getClass("YTGuideFeedController");
+    YTVHookClassMethodSafe(gf, @selector(didSelectWhatToWatch),
+                           (IMP)hook_guideFeed_didSelectWTW, (IMP *)&orig_guideFeed_didSelectWTW);
+    YTVHookClassMethodSafe(gf, @selector(addCategories),
+                           (IMP)hook_guideFeed_addCategories, (IMP *)&orig_guideFeed_addCategories);
+    YTVHookClassMethodSafe(gf, @selector(updateViews:),
+                           (IMP)hook_guideFeed_updateViews, (IMP *)&orig_guideFeed_updateViews);
+    YTVHookClassMethodSafe(gf, @selector(handleEntries:),
+                           (IMP)hook_guideFeed_handleEntries, (IMP *)&orig_guideFeed_handleEntries);
+    YTVHookClassMethodSafe(gf, @selector(authenticationDidChangeWithAuth:),
+                           (IMP)hook_guideFeed_authDidChange, (IMP *)&orig_guideFeed_authDidChange);
+}
+
+__attribute__((constructor))
+static void YTVSignedInFixesInit(void) {
+    @autoreleasepool {
+        YTVInstallSignedInAndKaraokeHooks();
+        Class uiApp = objc_getClass("UIApplication");
+        if (uiApp) {
+            [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
+                                                              object:nil
+                                                               queue:[NSOperationQueue mainQueue]
+                                                          usingBlock:^(NSNotification *n) {
+                (void)n;
+                YTVInstallSignedInAndKaraokeHooks();
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    YTVInstallSignedInAndKaraokeHooks();
+                    YTVWarmupSolverOnMainAsync();
+                });
+            }];
+            [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                              object:nil
+                                                               queue:[NSOperationQueue mainQueue]
+                                                          usingBlock:^(NSNotification *n) {
+                (void)n;
+                YTVInstallSignedInAndKaraokeHooks();
+                YTVWarmupSolverOnMainAsync();
+            }];
+        }
+    }
+}
+
 static void (*orig_pvc_playbackDidFailWithError)(id, SEL, id) = NULL;
 static void hook_pvc_playbackDidFailWithError(id self, SEL _cmd, id err) {
+    NSError *nsErr = [err isKindOfClass:[NSError class]] ? (NSError *)err : nil;
+    NSError *itemErr = nil;
+    NSString *lastLog = @"";
+    id pl = nil;
+    Ivar plIv = class_getInstanceVariable(object_getClass(self), "_player");
+    if (plIv) pl = object_getIvar(self, plIv);
+    if (!pl && [self respondsToSelector:@selector(player)]) pl = ((id (*)(id, SEL))objc_msgSend)(self, @selector(player));
+    id item = nil;
+    if (pl) {
+        SEL curSel = sel_registerName("currentItem");
+        if ([pl respondsToSelector:curSel]) item = ((id (*)(id, SEL))objc_msgSend)(pl, curSel);
+        if (!item) {
+            Ivar itemIv = class_getInstanceVariable(object_getClass(pl), "_playerItem");
+            if (itemIv) item = object_getIvar(pl, itemIv);
+        }
+    }
+    if ([item isKindOfClass:[AVPlayerItem class]]) {
+        AVPlayerItem *avi = (AVPlayerItem *)item;
+        itemErr = avi.error;
+        NSArray *ev = avi.errorLog.events;
+        if ([ev count] > 0) {
+            AVPlayerItemErrorLogEvent *last = [ev lastObject];
+            lastLog = [NSString stringWithFormat:@"status=%ld dom=%@ uri=%@ cmt=%@",
+                       (long)last.errorStatusCode, last.errorDomain, last.URI, last.errorComment];
+        }
+    }
+    YTVLog(@"PVC playbackDidFailWithError: err=%@ (dom=%@ code=%ld) itemErr=%@ [%@]",
+           nsErr.localizedDescription ?: err, nsErr.domain, (long)nsErr.code,
+           itemErr.localizedDescription ?: itemErr, lastLog);
     if (orig_pvc_playbackDidFailWithError) orig_pvc_playbackDidFailWithError(self, _cmd, err);
     id watchVC = YTVFindWatchVCFromPlayerVC(self);
     if (watchVC) {
