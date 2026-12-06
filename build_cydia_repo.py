@@ -10,6 +10,7 @@ import posixpath
 import shutil
 import struct
 import subprocess
+import threading
 import urllib.request
 import zlib
 import paramiko
@@ -61,12 +62,12 @@ PACKAGES_META = [
     {
         "id": "com.luongvu92.ytvoicefix",
         "name": "YouTube Legacy All-in-One Fix",
-        "version": "1.0.7",
+        "version": "1.0.8",
         "section": "Tweaks",
         "depends": "mobilesubstrate, firmware (>= 9.0)",
         "short_desc": "Vá tìm kiếm giọng nói, cứu video lỗi luồng phát, tự chuyển bài khi hết, lọc feed & thêm nút Fullscreen cho YouTube v2.0.0.",
         "highlights": [
-            "Tự động chuyển sang bài tiếp theo khi hết video đơn (Tìm kiếm / Trang chủ / Đề xuất) hoặc danh sách phát lỗi, giữ nguyên chế độ Fullscreen khi tự chuyển và tự bỏ qua video hỏng.",
+            "Tự động chuyển sang bài tiếp theo khi hết video đơn (Tìm kiếm / Trang chủ / Đề xuất) kể cả khi tắt màn hình/chạy nền hoặc danh sách phát lỗi, giữ nguyên Fullscreen và tự bỏ qua video hỏng.",
             "Sửa tìm kiếm giọng nói Google Speech v2 (khởi động mic tức thì, phát lại tiếng 'tích' speak_now khi bấm micro, không mất âm đầu, cắt cuối câu tự nhiên, hỗ trợ tiếng Việt & ngôn ngữ máy).",
             "Cứu các video báo 'Video đã bị xóa' / 'Không có luồng phát' bằng visitorData động + đa client (ANDROID/ANDROID_VR/IOS) + bộ ghép AdaptiveHLS cục bộ + hỗ trợ phiên đăng nhập YouTube + giảm spam rate-limit và hiển thị đúng lý do khi YouTube yêu cầu xác minh robot.",
             "Lọc item lỗi/đã xóa trên bảng tin, giữ nút phân trang, gỡ mục 'Trực tiếp' bị lỗi, vá crash openURL:nil.",
@@ -596,8 +597,26 @@ def main():
         wifi_host = os.environ.get("YTV_SSH_HOST", "").strip()
         if not wifi_host:
             raise RuntimeError("No USB iPad connected and YTV_SSH_HOST is not set!")
-        print(f"Connected SSH over Wi-Fi {wifi_host}")
-        ssh.connect(wifi_host, port=22, username="root", password="alpine", timeout=10)
+        print(f"Connected SSH over Wi-Fi {wifi_host}", flush=True)
+        ssh.connect(wifi_host, port=22, username="root", password="alpine", timeout=15)
+        ssh.get_transport().set_keepalive(1)
+
+    stop_ka = threading.Event()
+    def _ka_loop():
+        while not stop_ka.is_set():
+            try:
+                t = ssh.get_transport()
+                if t and t.is_active():
+                    t.send_ignore()
+                    _, ko, _ = ssh.exec_command("true", timeout=4)
+                    ko.channel.recv_exit_status()
+            except Exception:
+                pass
+            stop_ka.wait(0.7)
+    ka_thread = threading.Thread(target=_ka_loop, daemon=True)
+    ka_thread.start()
+
+    ssh.exec_command("rm -rf /tmp/cydia_stage")[1].channel.recv_exit_status()
 
     vi_dict = extract_vi_strings()
     tr_locale_dir = os.path.join(SCRATCH, "tr_locale_cache")
@@ -607,7 +626,7 @@ def main():
     ytv_dylib = compile_universal_binary(
         ssh, "YTVoiceFix",
         os.path.join(REPO_DIR, "src", "ytvoicefix", "YTVoiceFix.m"),
-        ["Foundation", "UIKit", "CoreGraphics", "AVFoundation", "AudioToolbox", "CFNetwork"],
+        ["Foundation", "UIKit", "CoreGraphics", "AVFoundation", "CoreMedia", "AudioToolbox", "CFNetwork"],
         is_dylib=True,
     )
     bsh_dylib = compile_universal_binary(
@@ -804,6 +823,8 @@ exit 0
     }, setup_tdz)
     stanzas.append((m5, deb5, c5))
 
+    stop_ka.set()
+    ka_thread.join(timeout=2)
     ssh.exec_command("rm -rf /tmp/cydia_stage")[1].channel.recv_exit_status()
     ssh.close()
 
