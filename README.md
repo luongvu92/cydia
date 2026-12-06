@@ -7,14 +7,15 @@ Kho lưu trữ Cydia/APT mã nguồn mở dành cho các thiết bị jailbreak 
 
 ## Danh sách tweak & bản vá
 
-### YouTube Legacy All-in-One Fix (`com.luongvu92.ytvoicefix` v1.0.9)
-Vá tìm kiếm giọng nói, cứu video lỗi, tự chuyển bài khi hết/tắt màn, thêm nút nhạc Màn hình khóa & vuốt từ trên xuống cho YouTube v2.0.0.
+### YouTube Legacy All-in-One Fix (`com.luongvu92.ytvoicefix` v1.0.10)
+Vá tìm kiếm giọng nói, cứu video lỗi, giữ tiếng khi khóa/fullscreen, thêm nút phát inline & thẻ điều khiển Màn hình khóa an toàn ngoài vùng liệt.
 
-- Hỗ trợ đầy đủ khung điều khiển nhạc trên Màn hình khóa (tắt màn bấm Home 1 lần) & tai nghe: hiển thị tên bài/kênh/ảnh thu nhỏ/tiến độ qua MPNowPlayingInfoCenter và bấm chuyển bài (>>), lùi bài (<< theo lịch sử nghe), Phát/Tạm dừng, Tua qua MPRemoteCommandCenter.
-- Thêm thẻ điều khiển nhạc YouTube ngay khi vuốt từ trên xuống (Trung tâm thông báo) qua YTSpringBoardMedia, tự né vùng liệt cảm ứng TouchDeadZone ở mọi hướng xoay và bấm mở nhanh YouTube.
+- Thêm thẻ điều khiển nhạc YTSpringBoardMedia trực tiếp trên cả Màn hình khóa (tắt màn bấm Home 1 lần) và Trung tâm thông báo, kèm nút -10s / thanh tua / +10s, nút Phát-Tạm dừng, Bài trước/Sau, Mở YT và tăng/giảm âm lượng — tự động đặt hoàn toàn ngoài vùng liệt cảm ứng TouchDeadZone ở mọi hướng xoay và tự ẩn khi nhập mật mã.
+- Thêm bộ nút Bài trước (|<<) / Phát-Tạm dừng / Bài tiếp (>>|) ngay trong trình phát YouTube thường (chưa phóng toàn màn hình) khi mới mở video, tự né vùng liệt cảm ứng.
+- Sửa mất tiếng khi chuyển Fullscreen rồi tắt màn hình / khóa máy, giữ audio tiếp tục phát liên tục khi kéo thanh tua (scrubber) cả trong app lẫn trên Màn hình khóa, và giữ trạng thái MPNowPlayingInfoCenter chính xác.
 - Tự động chuyển sang bài tiếp theo khi hết video đơn (Tìm kiếm / Trang chủ / Đề xuất) kể cả khi tắt màn hình/chạy nền hoặc danh sách phát lỗi, giữ nguyên Fullscreen và tự bỏ qua video hỏng.
 - Sửa tìm kiếm giọng nói Google Speech v2 (khởi động mic tức thì, phát lại tiếng 'tích' speak_now khi bấm micro, không mất âm đầu, cắt cuối câu tự nhiên, hỗ trợ tiếng Việt & ngôn ngữ máy).
-- Cứu các video báo 'Video đã bị xóa' / 'Không có luồng phát' bằng visitorData động + đa client (ANDROID/ANDROID_VR/IOS) + bộ ghép AdaptiveHLS cục bộ + hỗ trợ phiên đăng nhập YouTube + giảm spam rate-limit và hiển thị đúng lý do khi YouTube yêu cầu xác minh robot.
+- Cứu các video báo 'Video đã bị xóa' / 'Không có luồng phát' bằng visitorData động + đa client + bộ ghép AdaptiveHLS cục bộ + hỗ trợ phiên đăng nhập YouTube + hiển thị rõ lý do khi YouTube yêu cầu xác minh không phải robot.
 - Lọc item lỗi/đã xóa trên bảng tin, giữ nút phân trang, gỡ mục 'Trực tiếp' bị lỗi, vá crash openURL:nil.
 - Thêm nút điều khiển Fullscreen hiện đại: -10s / Phát-Tạm dừng / +10s, chỉnh tốc độ 0.75x–2x, và nút Khóa màn hình chống chạm nhầm.
 - Tự động thêm NSMicrophoneUsageDescription vào Info.plist và bộ chuỗi thoại tiếng Việt khi cài đặt.
@@ -39,13 +40,12 @@ Cấu hình sẵn các danh mục Karaoke Bolero đa kênh (Song ca, Tone Nữ, 
 
 - **Tương thích:** iOS 8.0 – 10.3.x, cần cài sẵn YouTube v2.0.0 + TubeReplacer.
 
-### BottomSwipeHome (`com.luongvu92.bottomswipehome` v1.0.5)
-Vuốt từ cạnh dưới lên để mở khóa màn hình khóa và thoát ứng dụng về Home trên iOS 10.
+### BottomSwipeHome (`com.luongvu92.bottomswipehome` v1.0.6)
+Chỉ vuốt dọc từ cạnh dưới hướng hiện tại lên để mở khóa màn hình khóa và thoát ứng dụng về Home trên iOS 10.
 
-- Vuốt từ mép dưới lên (toàn bộ 100% cạnh dưới) ở Màn hình khóa để mở khóa trực tiếp khi máy không đặt mật khẩu (hoặc mở bàn phím mật khẩu sau khi nhấc tay nếu có đặt mật khẩu, không gây vô hiệu hóa máy).
-- Sửa lỗi iOS 10.3.3 trên máy không mật khẩu khiến unlockWithRequest kẹt ở Màn hình khóa bằng cách gọi trực tiếp unlockUIFromSource với SBUIUnlockOptionsTurnOnScreenFirstKey=@NO khi màn hình đang bật.
-- Giữ cử chỉ cạnh dưới luôn hoạt động trên Màn hình khóa qua SBSystemGestureManager & SBDashBoardViewController và cách ly chạm (cancelsTouchesInView).
-- Trong ứng dụng / đa nhiệm: vuốt từ mép dưới lên để thoát về Home ngay lập tức, tắt grabber và xử lý mọi ứng dụng kể cả toàn màn hình.
+- Quy đổi chuẩn xác hệ tọa độ theo hướng màn hình (Portrait / Landscape) và chỉ nhận cử chỉ vuốt dọc hướng thẳng lên từ đúng mép dưới vật lý; bỏ qua hoàn toàn thao tác vuốt từ mép trái/phải/trên hoặc vuốt ngang.
+- Ở Màn hình khóa không đặt mật khẩu: vuốt dọc từ mép dưới lên để mở khóa trực tiếp (hoặc mở bàn phím mật khẩu sau khi nhấc tay nếu có mật khẩu, không gây vô hiệu hóa máy).
+- Trong ứng dụng / đa nhiệm: vuốt dọc từ mép dưới lên để thoát về Home ngay lập tức, tắt grabber và xử lý mọi ứng dụng kể cả toàn màn hình.
 - Tắt hoàn toàn cử chỉ mở Trung tâm kiểm soát (Control Center) để tránh xung đột với thao tác vuốt về Home.
 
 - **Tương thích:** iOS 10.0 – 10.3.x (armv7 & arm64).
