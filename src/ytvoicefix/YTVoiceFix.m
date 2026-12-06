@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include "CydiaSubstrate.h"
@@ -100,15 +101,15 @@ static NSData *YTVCleanAndTrimPCM(NSData *pcmData, NSTimeInterval firstSpeech, N
     NSUInteger startSample = 0;
     NSUInteger endSample = totalSamples;
     if (hasSpeech && firstSpeech >= 0.0 && lastSpeech >= firstSpeech) {
-        // Keep everything from 0.0s whenever speech started within the first second
-        double sSec = (firstSpeech <= 1.0) ? 0.0 : (firstSpeech - 0.55);
+        // Preserve generous pre-roll (from 0.0s if speech started early) and 0.40s trailing margin
+        double sSec = (firstSpeech <= 0.65) ? 0.0 : (firstSpeech - 0.40);
         if (sSec < 0.0) sSec = 0.0;
-        double eSec = lastSpeech + 0.55;
+        double eSec = lastSpeech + 0.40;
         double maxSec = (double)totalSamples / 16000.0;
         if (eSec > maxSec) eSec = maxSec;
         NSUInteger candStart = (NSUInteger)(sSec * 16000.0);
         NSUInteger candEnd = (NSUInteger)(eSec * 16000.0);
-        if (candEnd <= totalSamples && candEnd > candStart + 3200) {
+        if (candEnd <= totalSamples && candEnd > candStart + 1600) {
             startSample = candStart;
             endSample = candEnd;
         }
@@ -168,8 +169,148 @@ typedef NS_ENUM(NSInteger, YTVState) {
     YTVStateRecognizing = 2,
 };
 
+typedef struct {
+    BOOL hasHeardSpeech;
+    BOOL hasInitFloor;
+    float noiseFloorDb;
+    float peakSpeechDb;
+    double firstSpeechTime;
+    double lastSpeechTime;
+    double pendingSpeechTime;
+    double silenceDuration;
+    NSInteger speechFrames;
+    NSInteger consecutiveVoiced;
+    float hpPrevX;
+    float hpPrevY;
+} YTVVadState;
+
+static void YTVVadInit(YTVVadState *st) {
+    memset(st, 0, sizeof(*st));
+    st->noiseFloorDb = -52.0f;
+    st->peakSpeechDb = -35.0f;
+    st->firstSpeechTime = -1.0;
+    st->pendingSpeechTime = -1.0;
+}
+
+static const char *YTVVadProcessSamples(YTVVadState *st, const int16_t *samples, int count,
+                                        double frameStartSec, double dt, float *outNormLevel,
+                                        float *outHpDb, float *outPkDb) {
+    if (!samples || count <= 0 || dt <= 0.0) return NULL;
+
+    double sumSq = 0.0;
+    int16_t peakAbs = 0;
+    float px = st->hpPrevX;
+    float py = st->hpPrevY;
+    const float alpha = 0.945f; // ~145Hz high-pass @ 16kHz suppresses fan/table rumble & tap thumps
+    for (int i = 0; i < count; i++) {
+        float x = (float)samples[i];
+        float y = alpha * (py + x - px);
+        px = x;
+        py = y;
+        float ay = fabsf(y);
+        if (ay > (float)peakAbs) peakAbs = (int16_t)ay;
+        sumSq += (double)y * (double)y;
+    }
+    st->hpPrevX = px;
+    st->hpPrevY = py;
+
+    double rms = sqrt(sumSq / (double)count);
+    float hpRmsDb = (rms > 0.5) ? (float)(20.0 * log10(rms / 32768.0)) : -85.0f;
+    float hpPeakDb = (peakAbs > 1) ? (float)(20.0 * log10((double)peakAbs / 32768.0)) : -85.0f;
+    if (outHpDb) *outHpDb = hpRmsDb;
+    if (outPkDb) *outPkDb = hpPeakDb;
+
+    if (!st->hasInitFloor) {
+        st->hasInitFloor = YES;
+        float seed = hpRmsDb;
+        if (seed < -64.0f) seed = -64.0f;
+        if (seed > -28.0f) seed = -28.0f;
+        st->noiseFloorDb = seed;
+    }
+
+    float norm = (hpRmsDb + 54.0f) / 42.0f;
+    if (norm < 0.02f) norm = 0.02f;
+    if (norm > 1.0f) norm = 1.0f;
+    if (outNormLevel) *outNormLevel = norm;
+
+    float onsetThresh = fmaxf(-50.0f, st->noiseFloorDb + 6.5f);
+    float strongThresh = fmaxf(-42.0f, st->noiseFloorDb + 9.0f);
+    float holdThresh = fmaxf(st->noiseFloorDb + 4.8f, fminf(-39.0f, st->peakSpeechDb - 24.0f));
+    double elapsed = frameStartSec + dt;
+
+    if (!st->hasHeardSpeech) {
+        BOOL strongTick = (hpRmsDb > strongThresh);
+        BOOL voicedTick = (hpRmsDb > onsetThresh) || (hpPeakDb > fmaxf(-24.0f, st->noiseFloorDb + 12.0f) && hpRmsDb > st->noiseFloorDb + 3.0f);
+
+        if (!voicedTick) {
+            float clamped = fmaxf(-64.0f, fminf(-25.0f, hpRmsDb));
+            if (clamped < st->noiseFloorDb) {
+                st->noiseFloorDb = st->noiseFloorDb * 0.65f + clamped * 0.35f;
+            } else {
+                st->noiseFloorDb = st->noiseFloorDb * 0.88f + fminf(clamped, st->noiseFloorDb + 8.0f) * 0.12f;
+            }
+            st->consecutiveVoiced = 0;
+            st->pendingSpeechTime = -1.0;
+        } else {
+            if (st->consecutiveVoiced == 0) st->pendingSpeechTime = frameStartSec;
+            st->consecutiveVoiced++;
+            if (st->consecutiveVoiced >= 3 || (strongTick && st->consecutiveVoiced >= 2)) {
+                st->hasHeardSpeech = YES;
+                st->firstSpeechTime = (st->pendingSpeechTime <= 0.45) ? 0.0 : (st->pendingSpeechTime - 0.15);
+                st->lastSpeechTime = elapsed;
+                st->speechFrames = st->consecutiveVoiced;
+                st->peakSpeechDb = hpRmsDb;
+                st->silenceDuration = 0.0;
+                YTVLog(@"Speech onset at %.2fs (hp=%.1f pk=%.1f floor=%.1f)", elapsed, hpRmsDb, hpPeakDb, st->noiseFloorDb);
+            }
+        }
+    } else {
+        BOOL isStrong = (hpRmsDb > st->noiseFloorDb + 8.0f);
+        BOOL isHeld = (hpRmsDb > holdThresh) || (hpPeakDb > fmaxf(-24.0f, st->noiseFloorDb + 11.0f) && hpRmsDb > holdThresh - 2.5f);
+
+        if (isHeld) {
+            st->consecutiveVoiced++;
+            st->speechFrames++;
+            st->lastSpeechTime = elapsed;
+            if (hpRmsDb > st->peakSpeechDb) {
+                st->peakSpeechDb = hpRmsDb;
+            } else {
+                st->peakSpeechDb = st->peakSpeechDb * 0.992f + hpRmsDb * 0.008f;
+            }
+            if (isStrong || st->consecutiveVoiced >= 2 || st->silenceDuration < 0.20) {
+                st->silenceDuration = 0.0;
+            }
+        } else {
+            st->consecutiveVoiced = 0;
+            st->silenceDuration += dt;
+            if (st->silenceDuration >= 0.16 && hpRmsDb < st->peakSpeechDb - 10.0f) {
+                float clamped = fmaxf(-64.0f, fminf(-25.0f, hpRmsDb));
+                if (clamped < st->noiseFloorDb) {
+                    st->noiseFloorDb = st->noiseFloorDb * 0.72f + clamped * 0.28f;
+                } else if (clamped < st->noiseFloorDb + 4.0f) {
+                    st->noiseFloorDb = st->noiseFloorDb * 0.96f + clamped * 0.04f;
+                }
+            }
+        }
+    }
+
+    if (st->hasHeardSpeech && st->speechFrames >= 6 && st->silenceDuration >= 1.15) {
+        return "end_of_speech";
+    }
+    if (st->hasHeardSpeech && st->speechFrames >= 3 && st->silenceDuration >= 1.35) {
+        return "short_phrase_cutoff";
+    }
+    if (!st->hasHeardSpeech && elapsed >= 5.0) {
+        return "no_speech_timeout";
+    }
+    if (elapsed >= 14.0) {
+        return "max_limit";
+    }
+    return NULL;
+}
+
 @interface YTVoiceSession : NSObject
-@property (nonatomic, assign) YTVState state;
+@property (atomic, assign) YTVState state;
 @property (nonatomic, weak) id client;
 @property (nonatomic, weak) id delegate;
 @property (nonatomic, strong) AVAudioRecorder *recorder;
@@ -177,6 +318,8 @@ typedef NS_ENUM(NSInteger, YTVState) {
 @property (nonatomic, strong) NSURLSessionDataTask *uploadTask;
 @property (nonatomic, strong) NSURL *wavURL;
 @property (nonatomic, strong) NSArray *lastResults;
+@property (nonatomic, assign) NSTimeInterval captureStartWall;
+@property (nonatomic, assign) NSTimeInterval lastTickWall;
 @property (nonatomic, assign) NSTimeInterval elapsed;
 @property (nonatomic, assign) NSTimeInterval silenceDuration;
 @property (nonatomic, assign) NSTimeInterval pendingSpeechTime;
@@ -188,9 +331,17 @@ typedef NS_ENUM(NSInteger, YTVState) {
 @property (nonatomic, assign) NSInteger speechFrames;
 @property (nonatomic, assign) NSInteger consecutiveVoiced;
 @property (nonatomic, assign) BOOL hasHeardSpeech;
-@property (nonatomic, assign) float smoothedLevel;
+@property (atomic, assign) float smoothedLevel;
 @property (nonatomic, copy) NSString *languageCode;
-@property (nonatomic, assign) BOOL canceled;
+@property (atomic, assign) BOOL canceled;
+@property (atomic, assign) NSInteger captureToken;
+@property (atomic, assign) AudioQueueRef audioQueue;
+@property (atomic, assign) BOOL aqStopping;
+@property (atomic, assign) NSInteger aqFramesReceived;
+@property (nonatomic, strong) NSMutableData *pcmBuffer;
+@property (nonatomic, assign) YTVVadState vadState;
+- (void)handleAudioQueueBuffer:(AudioQueueBufferRef)inBuffer queue:(AudioQueueRef)inAQ;
+- (void)stopCaptureAndRecognize;
 @end
 
 static void YTVWarmAudioSessionForRecord(void) {
@@ -213,6 +364,15 @@ static void YTVWarmAudioSessionForRecord(void) {
     }
 }
 
+static void YTVAudioQueueCallback(void *inUserData, AudioQueueRef inAQ, AudioQueueBufferRef inBuffer,
+                                  const AudioTimeStamp *inStartTime, UInt32 inNumPackets,
+                                  const AudioStreamPacketDescription *inPacketDesc) {
+    (void)inStartTime; (void)inNumPackets; (void)inPacketDesc;
+    YTVoiceSession *sess = (__bridge YTVoiceSession *)inUserData;
+    if (!sess) return;
+    [sess handleAudioQueueBuffer:inBuffer queue:inAQ];
+}
+
 @implementation YTVoiceSession
 
 - (void)dealloc {
@@ -225,11 +385,26 @@ static void YTVWarmAudioSessionForRecord(void) {
     [audioSession setMode:AVAudioSessionModeDefault error:nil];
 }
 
+- (void)teardownAudioQueue {
+    AudioQueueRef aq = NULL;
+    @synchronized(self) {
+        self.aqStopping = YES;
+        aq = self.audioQueue;
+        self.audioQueue = NULL;
+    }
+    if (aq) {
+        AudioQueueStop(aq, true);
+        AudioQueueDispose(aq, true);
+    }
+}
+
 - (void)cleanupAudioAndNetwork {
+    self.captureToken++;
     if (self.meterTimer) {
         [self.meterTimer invalidate];
         self.meterTimer = nil;
     }
+    [self teardownAudioQueue];
     if (self.recorder) {
         if (self.recorder.isRecording) {
             [self.recorder stop];
@@ -239,6 +414,60 @@ static void YTVWarmAudioSessionForRecord(void) {
     if (self.uploadTask) {
         [self.uploadTask cancel];
         self.uploadTask = nil;
+    }
+}
+
+- (void)handleAudioQueueBuffer:(AudioQueueBufferRef)inBuffer queue:(AudioQueueRef)inAQ {
+    if (!inBuffer || !inAQ) return;
+    const char *cutoffReason = NULL;
+    NSInteger tok = 0;
+    BOOL shouldRequeue = NO;
+
+    @synchronized(self) {
+        if (self.aqStopping || inAQ != self.audioQueue || self.state != YTVStateCapturing) {
+            return;
+        }
+        tok = self.captureToken;
+        UInt32 byteLen = inBuffer->mAudioDataByteSize;
+        int sampleCount = (int)(byteLen / sizeof(int16_t));
+        if (sampleCount > 0 && inBuffer->mAudioData) {
+            if (!self.pcmBuffer) {
+                self.pcmBuffer = [NSMutableData dataWithCapacity:32000 * 6];
+            }
+            double frameStartSec = (double)(self.pcmBuffer.length / sizeof(int16_t)) / 16000.0;
+            double dt = (double)sampleCount / 16000.0;
+            [self.pcmBuffer appendBytes:inBuffer->mAudioData length:byteLen];
+            self.aqFramesReceived++;
+
+            float norm = 0.02f;
+            float hpDb = -60.0f;
+            float pkDb = -60.0f;
+            YTVVadState vst = self.vadState;
+            cutoffReason = YTVVadProcessSamples(&vst, (const int16_t *)inBuffer->mAudioData, sampleCount,
+                                                frameStartSec, dt, &norm, &hpDb, &pkDb);
+            self.vadState = vst;
+            self.smoothedLevel = self.smoothedLevel * 0.40f + norm * 0.60f;
+            self.hasHeardSpeech = vst.hasHeardSpeech;
+            self.firstSpeechTime = vst.firstSpeechTime;
+            self.lastSpeechTime = vst.lastSpeechTime;
+            self.elapsed = frameStartSec + dt;
+            if (cutoffReason != NULL) {
+                YTVLog(@"AQ cutoff '%s' at %.2fs (sil=%.2fs frames=%ld floor=%.1f peak=%.1f)",
+                       cutoffReason, self.elapsed, vst.silenceDuration, (long)vst.speechFrames,
+                       vst.noiseFloorDb, vst.peakSpeechDb);
+            }
+        }
+        shouldRequeue = (!self.aqStopping && cutoffReason == NULL);
+    }
+
+    if (shouldRequeue) {
+        AudioQueueEnqueueBuffer(inAQ, inBuffer, 0, NULL);
+    } else if (cutoffReason != NULL) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.state == YTVStateCapturing && self.captureToken == tok) {
+                [self stopCaptureAndRecognize];
+            }
+        });
     }
 }
 
@@ -260,81 +489,153 @@ static void YTVWarmAudioSessionForRecord(void) {
     return cand;
 }
 
+- (BOOL)startAVAudioRecorderFallbackWithToken:(NSInteger)tok {
+    NSString *wavPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"yt_voice_capture.wav"];
+    [[NSFileManager defaultManager] removeItemAtPath:wavPath error:nil];
+    self.wavURL = [NSURL fileURLWithPath:wavPath];
+
+    NSDictionary *settings = @{
+        AVFormatIDKey: @(kAudioFormatLinearPCM),
+        AVSampleRateKey: @16000.0,
+        AVNumberOfChannelsKey: @1,
+        AVLinearPCMBitDepthKey: @16,
+        AVLinearPCMIsBigEndianKey: @NO,
+        AVLinearPCMIsFloatKey: @NO,
+        AVEncoderAudioQualityKey: @(AVAudioQualityHigh)
+    };
+
+    NSError *recErr = nil;
+    AVAudioRecorder *rec = [[AVAudioRecorder alloc] initWithURL:self.wavURL settings:settings error:&recErr];
+    if (!rec || recErr) {
+        YTVLog(@"AVAudioRecorder fallback init failed: %@", recErr);
+        return NO;
+    }
+    rec.meteringEnabled = YES;
+    if (![rec prepareToRecord] || ![rec record]) {
+        YTVLog(@"AVAudioRecorder fallback record failed");
+        return NO;
+    }
+
+    self.recorder = rec;
+    self.captureStartWall = CFAbsoluteTimeGetCurrent();
+    self.lastTickWall = self.captureStartWall;
+    self.noiseFloorDb = -52.0f;
+    self.floorSamples = 0;
+
+    NSTimer *tm = [NSTimer timerWithTimeInterval:0.04 target:self selector:@selector(onMeterTick:) userInfo:@(tok) repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:tm forMode:NSRunLoopCommonModes];
+    self.meterTimer = tm;
+    YTVLog(@"Capture fallback started via AVAudioRecorder (lang=%@)", self.languageCode);
+    return YES;
+}
+
 - (void)startCaptureWithClient:(id)client delegate:(id)delegate {
     dispatch_block_t startBlock = ^{
         [self cleanupAudioAndNetwork];
+        NSInteger tok = ++self.captureToken;
         self.client = client;
         self.delegate = delegate;
         self.lastResults = nil;
         self.canceled = NO;
+        self.captureStartWall = CFAbsoluteTimeGetCurrent();
+        self.lastTickWall = self.captureStartWall;
         self.elapsed = 0;
         self.silenceDuration = 0;
         self.pendingSpeechTime = -1.0;
         self.firstSpeechTime = -1.0;
         self.lastSpeechTime = 0.0;
-        self.noiseFloorDb = -46.0f;
+        self.noiseFloorDb = -52.0f;
         self.peakSpeechAvgDb = -35.0f;
         self.floorSamples = 0;
         self.speechFrames = 0;
         self.consecutiveVoiced = 0;
         self.hasHeardSpeech = NO;
         self.smoothedLevel = 0.05f;
+        self.aqFramesReceived = 0;
+        self.aqStopping = NO;
+        self.pcmBuffer = [NSMutableData dataWithCapacity:32000 * 6];
+        YTVVadState vst;
+        YTVVadInit(&vst);
+        self.vadState = vst;
         self.languageCode = [self resolveLanguageFromDelegate:delegate];
 
         YTVWarmAudioSessionForRecord();
 
-        NSString *wavPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"yt_voice_capture.wav"];
-        [[NSFileManager defaultManager] removeItemAtPath:wavPath error:nil];
-        self.wavURL = [NSURL fileURLWithPath:wavPath];
+        AudioStreamBasicDescription fmt = {0};
+        fmt.mSampleRate = 16000.0;
+        fmt.mFormatID = kAudioFormatLinearPCM;
+        fmt.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+        fmt.mBytesPerPacket = 2;
+        fmt.mFramesPerPacket = 1;
+        fmt.mBytesPerFrame = 2;
+        fmt.mChannelsPerFrame = 1;
+        fmt.mBitsPerChannel = 16;
 
-        NSDictionary *settings = @{
-            AVFormatIDKey: @(kAudioFormatLinearPCM),
-            AVSampleRateKey: @16000.0,
-            AVNumberOfChannelsKey: @1,
-            AVLinearPCMBitDepthKey: @16,
-            AVLinearPCMIsBigEndianKey: @NO,
-            AVLinearPCMIsFloatKey: @NO,
-            AVEncoderAudioQualityKey: @(AVAudioQualityHigh)
-        };
-
-        NSError *recErr = nil;
-        AVAudioRecorder *rec = [[AVAudioRecorder alloc] initWithURL:self.wavURL settings:settings error:&recErr];
-        if (!rec || recErr) {
-            YTVLog(@"AVAudioRecorder init failed: %@", recErr);
-            [self restorePlaybackAudioSession];
-            self.state = YTVStateIdle;
-            id err = [NSClassFromString(@"GSKSpeechError") speechErrorForRecording];
-            if ([delegate respondsToSelector:@selector(recognitionDidFail:withError:)]) {
-                [delegate recognitionDidFail:client withError:err];
+        AudioQueueRef aq = NULL;
+        OSStatus aqSt = AudioQueueNewInput(&fmt, YTVAudioQueueCallback, (__bridge void *)self, NULL, NULL, 0, &aq);
+        BOOL aqStarted = NO;
+        if (aqSt == noErr && aq) {
+            for (int i = 0; i < 4; i++) {
+                AudioQueueBufferRef buf = NULL;
+                if (AudioQueueAllocateBuffer(aq, 1280, &buf) == noErr && buf) {
+                    AudioQueueEnqueueBuffer(aq, buf, 0, NULL);
+                }
             }
-            return;
+            @synchronized(self) {
+                self.audioQueue = aq;
+            }
+            aqSt = AudioQueueStart(aq, NULL);
+            if (aqSt == noErr) {
+                aqStarted = YES;
+                YTVLog(@"Capture started via AudioQueue (lang=%@, 40ms frames)", self.languageCode);
+            } else {
+                YTVLog(@"AudioQueueStart failed st=%d, tearing down for fallback", (int)aqSt);
+                [self teardownAudioQueue];
+            }
+        } else {
+            YTVLog(@"AudioQueueNewInput failed st=%d, falling back", (int)aqSt);
         }
 
-        rec.meteringEnabled = YES;
-        if (![rec prepareToRecord] || ![rec record]) {
-            YTVLog(@"AVAudioRecorder record failed");
-            [self restorePlaybackAudioSession];
-            self.state = YTVStateIdle;
-            id err = [NSClassFromString(@"GSKSpeechError") speechErrorForRecording];
-            if ([delegate respondsToSelector:@selector(recognitionDidFail:withError:)]) {
-                [delegate recognitionDidFail:client withError:err];
+        if (!aqStarted) {
+            if (![self startAVAudioRecorderFallbackWithToken:tok]) {
+                [self restorePlaybackAudioSession];
+                self.state = YTVStateIdle;
+                id err = [NSClassFromString(@"GSKSpeechError") speechErrorForRecording];
+                if ([delegate respondsToSelector:@selector(recognitionDidFail:withError:)]) {
+                    [delegate recognitionDidFail:client withError:err];
+                }
+                return;
             }
-            return;
         }
 
-        self.recorder = rec;
         self.state = YTVStateCapturing;
-        YTVLog(@"Capture started (lang=%@, mode=Default)", self.languageCode);
-
         if ([delegate respondsToSelector:@selector(captureDidStart:)]) {
             [delegate captureDidStart:client];
         }
 
-        self.meterTimer = [NSTimer scheduledTimerWithTimeInterval:0.04
-                                                           target:self
-                                                         selector:@selector(onMeterTick:)
-                                                         userInfo:nil
-                                                          repeats:YES];
+        if (aqStarted) {
+            // Watchdog: if AudioQueue fails to yield PCM buffers in 0.6s, switch to AVAudioRecorder fallback;
+            // also enforce hard 14.5s wall-clock ceiling so capture can never hang.
+            __weak YTVoiceSession *weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.65 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                YTVoiceSession *s = weakSelf;
+                if (!s || s.state != YTVStateCapturing || s.captureToken != tok) return;
+                if (s.aqFramesReceived == 0 && s.audioQueue) {
+                    YTVLog(@"AudioQueue yielded 0 frames after 0.65s -> switching to AVAudioRecorder fallback");
+                    [s teardownAudioQueue];
+                    if (![s startAVAudioRecorderFallbackWithToken:tok]) {
+                        [s stopCaptureAndRecognize];
+                    }
+                }
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(14.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                YTVoiceSession *s = weakSelf;
+                if (s && s.state == YTVStateCapturing && s.captureToken == tok) {
+                    YTVLog(@"Wall-clock hard max ceiling hit at %.2fs", CFAbsoluteTimeGetCurrent() - s.captureStartWall);
+                    [s stopCaptureAndRecognize];
+                }
+            });
+        }
     };
     if ([NSThread isMainThread]) {
         startBlock();
@@ -344,100 +645,105 @@ static void YTVWarmAudioSessionForRecord(void) {
 }
 
 - (void)onMeterTick:(NSTimer *)timer {
-    if (self.state != YTVStateCapturing || !self.recorder) {
+    NSInteger expectedTok = [timer.userInfo isKindOfClass:[NSNumber class]] ? [timer.userInfo integerValue] : self.captureToken;
+    if (self.state != YTVStateCapturing || !self.recorder || expectedTok != self.captureToken) {
         [timer invalidate];
-        self.meterTimer = nil;
+        if (self.meterTimer == timer) self.meterTimer = nil;
         return;
     }
+
+    double now = CFAbsoluteTimeGetCurrent();
+    double dt = now - self.lastTickWall;
+    if (dt < 0.005) dt = 0.005;
+    if (dt > 0.5) dt = 0.5;
+    self.lastTickWall = now;
+    self.elapsed = now - self.captureStartWall;
 
     [self.recorder updateMeters];
     float avgDb = [self.recorder averagePowerForChannel:0];
     float peakDb = [self.recorder peakPowerForChannel:0];
-    self.elapsed += 0.04;
 
-    // Normalize dB (-52..-10) -> 0.0..1.0 for GIPSpeechWindowController waveform
     float norm = (avgDb + 52.0f) / 42.0f;
     if (norm < 0.02f) norm = 0.02f;
     if (norm > 1.0f) norm = 1.0f;
     self.smoothedLevel = self.smoothedLevel * 0.40f + norm * 0.60f;
 
-    if (!self.hasHeardSpeech) {
-        // Track quiet room ambient baseline only (never poison noiseFloorDb with opening speech)
-        if (avgDb <= -36.0f) {
-            float clampedFloor = avgDb;
-            if (clampedFloor < -56.0f) clampedFloor = -56.0f;
-            if (self.floorSamples == 0) {
-                self.noiseFloorDb = clampedFloor;
-            } else {
-                self.noiseFloorDb = self.noiseFloorDb * 0.78f + clampedFloor * 0.22f;
-            }
-            self.floorSamples++;
-        }
+    if (self.floorSamples == 0) {
+        self.noiseFloorDb = fmaxf(-62.0f, fminf(-28.0f, avgDb));
+        self.floorSamples = 1;
+    }
 
-        // Immediate onset detection from tick 1 so leading words right after mic tap are caught
-        float onsetAvg = fmaxf(-40.0f, self.noiseFloorDb + 4.0f);
-        float onsetPeak = fmaxf(-26.0f, self.noiseFloorDb + 8.5f);
-        BOOL strongOnset = (avgDb > self.noiseFloorDb + 6.5f && avgDb > -37.0f);
-        BOOL instantStart = (self.elapsed <= 0.28 && avgDb > -34.0f);
-        BOOL tickVoiced = (avgDb > onsetAvg) || (peakDb > onsetPeak && avgDb > self.noiseFloorDb + 2.0f) || instantStart;
+    if (!self.hasHeardSpeech) {
+        float onsetAvg = fmaxf(-46.0f, self.noiseFloorDb + 6.5f);
+        float onsetPeak = fmaxf(-25.0f, self.noiseFloorDb + 10.5f);
+        BOOL strongOnset = (avgDb > self.noiseFloorDb + 8.5f && avgDb > -40.0f);
+        BOOL tickVoiced = (avgDb > onsetAvg) || (peakDb > onsetPeak && avgDb > self.noiseFloorDb + 3.0f);
         if (tickVoiced) {
             if (self.consecutiveVoiced == 0) {
-                self.pendingSpeechTime = fmax(0.0, self.elapsed - 0.04);
+                self.pendingSpeechTime = fmax(0.0, self.elapsed - dt);
             }
             self.consecutiveVoiced++;
-            if (self.consecutiveVoiced >= 2 || strongOnset || instantStart) {
+            if (self.consecutiveVoiced >= 3 || (strongOnset && self.consecutiveVoiced >= 2)) {
                 self.hasHeardSpeech = YES;
-                self.firstSpeechTime = (self.pendingSpeechTime <= 0.40) ? 0.0 : (self.pendingSpeechTime - 0.12);
+                self.firstSpeechTime = (self.pendingSpeechTime <= 0.45) ? 0.0 : (self.pendingSpeechTime - 0.15);
                 self.lastSpeechTime = self.elapsed;
                 self.speechFrames = self.consecutiveVoiced;
                 self.peakSpeechAvgDb = avgDb;
                 self.silenceDuration = 0;
-                YTVLog(@"Speech onset at %.2fs (avg=%.1f peak=%.1f floor=%.1f)", self.elapsed, avgDb, peakDb, self.noiseFloorDb);
+                YTVLog(@"Fallback onset at %.2fs (avg=%.1f peak=%.1f floor=%.1f)", self.elapsed, avgDb, peakDb, self.noiseFloorDb);
             }
         } else {
+            float clamped = fmaxf(-62.0f, fminf(-25.0f, avgDb));
+            if (clamped < self.noiseFloorDb) {
+                self.noiseFloorDb = self.noiseFloorDb * 0.65f + clamped * 0.35f;
+            } else {
+                self.noiseFloorDb = self.noiseFloorDb * 0.88f + fminf(clamped, self.noiseFloorDb + 8.0f) * 0.12f;
+            }
+            self.floorSamples++;
             self.consecutiveVoiced = 0;
         }
     } else {
-        // Patient endpointer (~0.95s..1.15s genuine silence) preserving soft consonants and phrasing pauses
-        float holdGuard = self.noiseFloorDb + 4.5f;
-        float relDrop = fminf(self.peakSpeechAvgDb - 20.0f, -29.0f);
-        float speechHoldThresh = fmaxf(-41.0f, fmaxf(holdGuard, relDrop));
-        float resumeThresh = fmaxf(-39.5f, self.noiseFloorDb + 5.0f);
+        float holdThresh = fmaxf(self.noiseFloorDb + 4.8f, fminf(-39.0f, self.peakSpeechAvgDb - 24.0f));
+        BOOL isStrong = (avgDb > self.noiseFloorDb + 8.0f);
+        BOOL isHeld = (avgDb > holdThresh) || (peakDb > fmaxf(-24.0f, self.noiseFloorDb + 11.0f) && avgDb > holdThresh - 2.5f);
 
-        if (avgDb > speechHoldThresh) {
+        if (isHeld) {
             self.consecutiveVoiced++;
             self.speechFrames++;
             self.lastSpeechTime = self.elapsed;
             if (avgDb > self.peakSpeechAvgDb) {
                 self.peakSpeechAvgDb = avgDb;
             } else {
-                self.peakSpeechAvgDb = self.peakSpeechAvgDb * 0.99f + avgDb * 0.01f;
+                self.peakSpeechAvgDb = self.peakSpeechAvgDb * 0.992f + avgDb * 0.008f;
             }
-            // Reset silence on clear resumption or consecutive tail ticks
-            if (avgDb > self.noiseFloorDb + 8.5f || (avgDb > resumeThresh && self.consecutiveVoiced >= 2) || self.silenceDuration < 0.25) {
+            if (isStrong || self.consecutiveVoiced >= 2 || self.silenceDuration < 0.20) {
                 self.silenceDuration = 0;
             }
-        } else if (peakDb > fmaxf(-25.0f, self.noiseFloorDb + 9.0f) && avgDb > resumeThresh - 3.0f) {
-            // Brief consonant/plosive tail
-            self.lastSpeechTime = self.elapsed;
-            self.silenceDuration = fmax(0.0, self.silenceDuration - 0.02);
         } else {
             self.consecutiveVoiced = 0;
-            self.silenceDuration += 0.04;
+            self.silenceDuration += dt;
+            if (self.silenceDuration >= 0.16 && avgDb < self.peakSpeechAvgDb - 10.0f) {
+                float clamped = fmaxf(-62.0f, fminf(-25.0f, avgDb));
+                if (clamped < self.noiseFloorDb) {
+                    self.noiseFloorDb = self.noiseFloorDb * 0.72f + clamped * 0.28f;
+                } else if (clamped < self.noiseFloorDb + 4.0f) {
+                    self.noiseFloorDb = self.noiseFloorDb * 0.96f + clamped * 0.04f;
+                }
+            }
         }
     }
 
-    if (self.hasHeardSpeech && self.speechFrames >= 4 && self.silenceDuration >= 0.95) {
-        YTVLog(@"End-of-speech cutoff at %.2fs (sil=%.2fs frames=%ld floor=%.1f peakAvg=%.1f)", self.elapsed, self.silenceDuration, (long)self.speechFrames, self.noiseFloorDb, self.peakSpeechAvgDb);
+    if (self.hasHeardSpeech && self.speechFrames >= 6 && self.silenceDuration >= 1.15) {
+        YTVLog(@"Fallback end-of-speech at %.2fs (sil=%.2fs floor=%.1f peak=%.1f)", self.elapsed, self.silenceDuration, self.noiseFloorDb, self.peakSpeechAvgDb);
         [self stopCaptureAndRecognize];
-    } else if (self.hasHeardSpeech && self.speechFrames >= 2 && self.silenceDuration >= 1.15) {
-        YTVLog(@"Short-phrase cutoff at %.2fs (sil=%.2fs frames=%ld)", self.elapsed, self.silenceDuration, (long)self.speechFrames);
+    } else if (self.hasHeardSpeech && self.speechFrames >= 3 && self.silenceDuration >= 1.35) {
+        YTVLog(@"Fallback short-phrase cutoff at %.2fs (sil=%.2fs)", self.elapsed, self.silenceDuration);
         [self stopCaptureAndRecognize];
-    } else if (!self.hasHeardSpeech && self.elapsed >= 5.2) {
-        YTVLog(@"No speech detected timeout at %.2fs", self.elapsed);
+    } else if (!self.hasHeardSpeech && self.elapsed >= 5.0) {
+        YTVLog(@"Fallback no-speech timeout at %.2fs", self.elapsed);
         [self stopCaptureAndRecognize];
-    } else if (self.elapsed >= 11.0) {
-        YTVLog(@"Max capture limit reached at %.2fs", self.elapsed);
+    } else if (self.elapsed >= 14.0) {
+        YTVLog(@"Fallback max limit reached at %.2fs", self.elapsed);
         [self stopCaptureAndRecognize];
     }
 }
@@ -446,15 +752,28 @@ static void YTVWarmAudioSessionForRecord(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.state != YTVStateCapturing) return;
 
+        self.captureToken++;
         if (self.meterTimer) {
             [self.meterTimer invalidate];
             self.meterTimer = nil;
         }
+        BOOL usedAQ = (self.audioQueue != NULL || self.aqFramesReceived > 0);
+        [self teardownAudioQueue];
+
+        NSData *rawPcm = nil;
+        NSUInteger wavLen = 0;
         if (self.recorder) {
             if (self.recorder.isRecording) {
                 [self.recorder stop];
             }
             self.recorder = nil;
+            NSData *wavData = [NSData dataWithContentsOfURL:self.wavURL];
+            wavLen = wavData.length;
+            rawPcm = YTVExtractPCMFromWAV(wavData);
+            [[NSFileManager defaultManager] removeItemAtURL:self.wavURL error:nil];
+        } else if (usedAQ) {
+            rawPcm = [self.pcmBuffer copy];
+            self.pcmBuffer = nil;
         }
         [self restorePlaybackAudioSession];
 
@@ -467,13 +786,11 @@ static void YTVWarmAudioSessionForRecord(void) {
             [delegate captureDidFinish:client];
         }
 
-        NSData *wavData = [NSData dataWithContentsOfURL:self.wavURL];
-        NSData *rawPcm = YTVExtractPCMFromWAV(wavData);
-        [[NSFileManager defaultManager] removeItemAtURL:self.wavURL error:nil];
-
         NSData *pcmData = YTVCleanAndTrimPCM(rawPcm, self.firstSpeechTime, self.lastSpeechTime, self.hasHeardSpeech);
-        YTVLog(@"WAV=%lu rawPCM=%lu cleanPCM=%lu bytes (%.2fs)",
-               (unsigned long)wavData.length,
+        YTVLog(@"src=%s wall=%.2fs WAV=%lu rawPCM=%lu cleanPCM=%lu bytes (%.2fs)",
+               usedAQ ? "AudioQueue" : "AVAudioRecorder",
+               CFAbsoluteTimeGetCurrent() - self.captureStartWall,
+               (unsigned long)wavLen,
                (unsigned long)rawPcm.length,
                (unsigned long)pcmData.length,
                (double)pcmData.length / 32000.0);

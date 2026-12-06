@@ -7,7 +7,7 @@ Kho lưu trữ Cydia/APT mã nguồn mở dành cho các thiết bị jailbreak 
 
 ## Danh sách tweak & bản vá
 
-### YouTube Legacy All-in-One Fix (`com.luongvu92.ytvoicefix` v1.0.2)
+### YouTube Legacy All-in-One Fix (`com.luongvu92.ytvoicefix` v1.0.3)
 Vá tìm kiếm giọng nói, cứu video lỗi luồng phát, lọc feed & thêm nút Fullscreen hiện đại cho YouTube v2.0.0.
 
 - Sửa tìm kiếm giọng nói Google Speech v2 (khởi động mic tức thì, không mất âm đầu, cắt cuối câu tự nhiên, hỗ trợ tiếng Việt & ngôn ngữ máy).

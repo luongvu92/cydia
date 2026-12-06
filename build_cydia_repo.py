@@ -61,7 +61,7 @@ PACKAGES_META = [
     {
         "id": "com.luongvu92.ytvoicefix",
         "name": "YouTube Legacy All-in-One Fix",
-        "version": "1.0.2",
+        "version": "1.0.3",
         "section": "Tweaks",
         "depends": "mobilesubstrate, firmware (>= 9.0)",
         "short_desc": "Vá tìm kiếm giọng nói, cứu video lỗi luồng phát, lọc feed & thêm nút Fullscreen hiện đại cho YouTube v2.0.0.",
@@ -596,7 +596,7 @@ def main():
     ytv_dylib = compile_universal_binary(
         ssh, "YTVoiceFix",
         os.path.join(REPO_DIR, "src", "ytvoicefix", "YTVoiceFix.m"),
-        ["Foundation", "UIKit", "CoreGraphics", "AVFoundation", "CFNetwork"],
+        ["Foundation", "UIKit", "CoreGraphics", "AVFoundation", "AudioToolbox", "CFNetwork"],
         is_dylib=True,
     )
     bsh_dylib = compile_universal_binary(

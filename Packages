@@ -1,6 +1,6 @@
 Package: com.luongvu92.ytvoicefix
 Name: YouTube Legacy All-in-One Fix
-Version: 1.0.2
+Version: 1.0.3
 Architecture: iphoneos-arm
 Section: Tweaks
 Priority: optional
@@ -17,11 +17,11 @@ Description: Vá tìm kiếm giọng nói, cứu video lỗi luồng phát, lọ
  - Lọc item lỗi/đã xóa trên bảng tin, giữ nút phân trang, gỡ mục 'Trực tiếp' bị lỗi, vá crash openURL:nil.
  - Thêm nút điều khiển Fullscreen hiện đại: -10s / Phát-Tạm dừng / +10s, chỉnh tốc độ 0.75x–2x, và nút Khóa màn hình chống chạm nhầm.
  - Tự động thêm NSMicrophoneUsageDescription vào Info.plist và bộ chuỗi thoại tiếng Việt khi cài đặt.
-Filename: debs/com.luongvu92.ytvoicefix_1.0.2_iphoneos-arm.deb
-Size: 121292
-MD5sum: 417bcc48ba7d2c42c43ec531144cbb20
-SHA1: 07f7c91664b5df869aca7215e72c7d82c060b1cd
-SHA256: b6d8e285a457c40788555e4d923213a0d2f6ba0d6086c7a3605793aeb5e75794
+Filename: debs/com.luongvu92.ytvoicefix_1.0.3_iphoneos-arm.deb
+Size: 131014
+MD5sum: 91bac7df50033441d0b041f67bba53a2
+SHA1: 825e757670226e9a3a107c448ea295fe31a0fb9b
+SHA256: e867ec9385277cb15ee69058dc7c2c8df299a56c706a5849abf60dea1801349a
 
 Package: com.luongvu92.youtubevi
 Name: YouTube Legacy Tiếng Việt
@@ -41,10 +41,10 @@ Description: Việt hóa hơn 420 chuỗi giao diện cho YouTube v2.0.0 và twe
  - Cài đặt bộ ngôn ngữ tiếng Việt cho TubeReplacer và giao diện TubeReplacerPrefs trong Cài đặt.
  - Tự động sao lưu file gốc (.ytvi_bak) và khôi phục sạch sẽ nếu gỡ cài đặt.
 Filename: debs/com.luongvu92.youtubevi_1.0.0_iphoneos-arm.deb
-Size: 26266
-MD5sum: 479712a47f4600b522a51615e6a6005e
-SHA1: c5743b6c8876d19cdcd9d619dd83b43dd2d2c55c
-SHA256: a460a285ce93a85cd09c9c92cdde8d5af68513ad538ffd602cfbb07b8c377295
+Size: 26268
+MD5sum: 0cfa56cd24e716e21063464be922c5f3
+SHA1: 79b60814b2c79a5347693220ab385b3fdd0cde21
+SHA256: 4618f58c95c602e79cc983038df8ab2da8c20403ba0d4d3f86fd13aeb18c1315
 
 Package: com.luongvu92.ytkaraoke
 Name: YouTube Karaoke Bolero Preset
@@ -65,9 +65,9 @@ Description: Cấu hình sẵn các danh mục Karaoke Bolero đa kênh (Song ca
  - Tự động sao lưu cấu hình TubeReplacer cũ và khôi phục lại nếu gỡ gói này.
 Filename: debs/com.luongvu92.ytkaraoke_1.0.0_iphoneos-arm.deb
 Size: 11646
-MD5sum: 57960de74ae073e12164ff3063b7f4c4
-SHA1: 49f2695dccc171598d164a917e755e1d2f6f538d
-SHA256: c224fa9d68c7e76140b46b633d54e505fe54259d8d672246cf3d349a56e2b471
+MD5sum: 8de53428fc0d38772206c69af819bc92
+SHA1: 6d7ea326081252049a3ab192914227659645d605
+SHA256: 2d0d33d6e7760b0476070a8e745533502f6e6b25376732b6020f8478e542d5bb
 
 Package: com.luongvu92.bottomswipehome
 Name: BottomSwipeHome
@@ -87,10 +87,10 @@ Description: Vuốt từ cạnh dưới lên để mở khóa màn hình khóa v
  - Trong ứng dụng / đa nhiệm: vuốt từ mép dưới lên để thoát về Home ngay lập tức, tắt grabber và xử lý mọi ứng dụng kể cả toàn màn hình.
  - Tắt hoàn toàn cử chỉ mở Trung tâm kiểm soát (Control Center) để tránh xung đột với thao tác vuốt về Home.
 Filename: debs/com.luongvu92.bottomswipehome_1.0.1_iphoneos-arm.deb
-Size: 12820
-MD5sum: 1d904d20097a59d56caa1e83b1c81514
-SHA1: 13b250644d3bdbc4a6d7b6ca8de258680e3dc1bc
-SHA256: 0c2ad114840c67b6ef1fa774e0da0039671c946375ff607e5c509bd62e1ae9db
+Size: 12838
+MD5sum: a14eae7615f55d012c62bb827de6bc35
+SHA1: 2206c239b52eb33f1f51872895a4ffb99154e7e4
+SHA256: 36b30e4415cbf633ab9c48b6cc5efcfafe2ec0167e9f255429bb712e00301c37
 
 Package: com.luongvu92.touchdeadzone
 Name: TouchDeadZone
@@ -110,7 +110,7 @@ Description: Chặn cảm ứng ma / liệt tại các vùng vỡ kính ở tầ
  - Mặc định khi cài mới đặt Enabled = false để an toàn tuyệt đối trên máy bình thường; không ghi đè cấu hình có sẵn khi nâng cấp.
  - Hỗ trợ file tắt khẩn cấp /var/mobile/touchdeadzone_disable và log kiểm tra tọa độ /tmp/tdz_debug.log.
 Filename: debs/com.luongvu92.touchdeadzone_1.0.0_iphoneos-arm.deb
-Size: 13532
-MD5sum: 582192e57d21299b2ecdf55129f60dec
-SHA1: 30d3282d6d49f9ca8222a4ea0f320aa31dc87f77
-SHA256: 32a62ce3b91db7d3802906ddadf2ee30bf2b82ec6a616e31393c3d092c2161bd
+Size: 13536
+MD5sum: 7148f9042a870cbcc9dd212178696b37
+SHA1: 51cc2d049eae51f8da8ca635ad66f3e2988bf09c
+SHA256: aee96051f99e55ee8d102344c78ba7ffb00c03d79e3725a8b4e606351248a749
