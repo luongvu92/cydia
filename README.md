@@ -7,7 +7,7 @@ Kho lưu trữ Cydia/APT mã nguồn mở dành cho các thiết bị jailbreak 
 
 ## Danh sách tweak & bản vá
 
-### YouTube Legacy All-in-One Fix (`com.luongvu92.ytvoicefix` v1.0.6)
+### YouTube Legacy All-in-One Fix (`com.luongvu92.ytvoicefix` v1.0.7)
 Vá tìm kiếm giọng nói, cứu video lỗi luồng phát, tự chuyển bài khi hết, lọc feed & thêm nút Fullscreen cho YouTube v2.0.0.
 
 - Tự động chuyển sang bài tiếp theo khi hết video đơn (Tìm kiếm / Trang chủ / Đề xuất) hoặc danh sách phát lỗi, giữ nguyên chế độ Fullscreen khi tự chuyển và tự bỏ qua video hỏng.

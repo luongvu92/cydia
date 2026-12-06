@@ -2301,22 +2301,27 @@ static NSString *YTVRewriteMisleadingPlayerError(NSString *msg) {
     return msg;
 }
 
+static void YTVMaybeAutoSkipOnPlayerError(id watchVC);
+
 static void (*orig_watch_base_showErr)(id, SEL, id) = NULL;
 static void hook_watch_base_showErr(id self, SEL _cmd, NSString *msg) {
     NSString *rewritten = YTVRewriteMisleadingPlayerError(msg);
     if (orig_watch_base_showErr) orig_watch_base_showErr(self, _cmd, rewritten);
+    YTVMaybeAutoSkipOnPlayerError(self);
 }
 
 static void (*orig_watch_ipad_showErr)(id, SEL, id) = NULL;
 static void hook_watch_ipad_showErr(id self, SEL _cmd, NSString *msg) {
     NSString *rewritten = YTVRewriteMisleadingPlayerError(msg);
     if (orig_watch_ipad_showErr) orig_watch_ipad_showErr(self, _cmd, rewritten);
+    YTVMaybeAutoSkipOnPlayerError(self);
 }
 
 static void (*orig_watch_iphone_showErr)(id, SEL, id) = NULL;
 static void hook_watch_iphone_showErr(id self, SEL _cmd, NSString *msg) {
     NSString *rewritten = YTVRewriteMisleadingPlayerError(msg);
     if (orig_watch_iphone_showErr) orig_watch_iphone_showErr(self, _cmd, rewritten);
+    YTVMaybeAutoSkipOnPlayerError(self);
 }
 
 static BOOL gYTVFeedHooked = NO;
@@ -3172,6 +3177,8 @@ static NSString *gYTVAutoNextPendingForVid = nil;
 static CFAbsoluteTime gYTVAutoNextLastTriggerTime = 0;
 static CFAbsoluteTime gYTVAutoNextTransitionTime = 0;
 static NSInteger gYTVAutoNextFailCount = 0;
+static NSString *gYTVAutoNextLastErrVid = nil;
+static CFAbsoluteTime gYTVAutoNextLastErrTime = 0;
 static NSURLSession *gYTVAutoNextSession = nil;
 
 static void YTVEnsureAutoNextState(void) {
@@ -3545,31 +3552,160 @@ static void hook_pvc_statePlaying(id self, SEL _cmd) {
     YTVEnsureAutoNextState();
     @synchronized (gYTVAutoNextLock) {
         gYTVAutoNextFailCount = 0;
+        gYTVAutoNextLastErrVid = nil;
+        gYTVAutoNextLastErrTime = 0;
     }
 }
 
-static void (*orig_baseWatch_autoNextErr)(id, SEL, id) = NULL;
-static void hook_baseWatch_autoNextErr(id self, SEL _cmd, id msg) {
-    if (orig_baseWatch_autoNextErr) orig_baseWatch_autoNextErr(self, _cmd, msg);
+static const void *kYTVEOFStallTsKey = &kYTVEOFStallTsKey;
+
+static int YTVGetIvarInt(id obj, const char *name) {
+    if (!obj || !name) return 0;
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), name);
+    if (!iv) return 0;
+    const uint8_t *base = (const uint8_t *)(__bridge void *)obj;
+    return *(const int *)(base + ivar_getOffset(iv));
+}
+
+static double YTVObjCallDouble(id obj, SEL sel) {
+    if (!obj || ![obj respondsToSelector:sel]) return 0.0;
+    return ((double (*)(id, SEL))objc_msgSend)(obj, sel);
+}
+
+static id YTVFindWatchVCFromPlayerVC(id pvc) {
+    if (!pvc) return nil;
+    Class watchCls = objc_getClass("YTBaseWatchViewController");
+    if (!watchCls) return nil;
+    if ([pvc isKindOfClass:[UIViewController class]]) {
+        UIViewController *vc = [(UIViewController *)pvc parentViewController];
+        while (vc) {
+            if ([vc isKindOfClass:watchCls]) return vc;
+            vc = [vc parentViewController];
+        }
+        UIResponder *r = [[(UIViewController *)pvc view] nextResponder];
+        while (r) {
+            if ([r isKindOfClass:watchCls]) return r;
+            r = [r nextResponder];
+        }
+    }
+    return nil;
+}
+
+static BOOL YTVIsMLPlayerStuckAtEOF(id mlPlayer, double *outCur, double *outDur, float *outRate, int *outState) {
+    int state = YTVGetIvarInt(mlPlayer, "_state");
+    if (outState) *outState = state;
+    if (state == 7 || state <= 1) return NO;
+    if (YTVGetIvarBool(mlPlayer, "_manuallyPaused")) return NO;
+    if (YTVObjCallBool(mlPlayer, "isLive")) return NO;
+
+    AVPlayer *avp = (AVPlayer *)YTVGetIvarId(mlPlayer, "_player");
+    AVPlayerItem *item = (AVPlayerItem *)YTVGetIvarId(mlPlayer, "_playerItem");
+    if (![avp isKindOfClass:[AVPlayer class]] || ![item isKindOfClass:[AVPlayerItem class]]) return NO;
+    if (item.status != AVPlayerItemStatusReadyToPlay) return NO;
+
+    double cur = YTVObjCallDouble(mlPlayer, @selector(currentMediaTime));
+    double dur = YTVObjCallDouble(mlPlayer, @selector(totalMediaTime));
+    if (outCur) *outCur = cur;
+    if (outDur) *outDur = dur;
+    if (outRate) *outRate = avp.rate;
+    if (!isfinite(cur) || !isfinite(dur) || dur <= 3.0 || cur <= 3.0) return NO;
+    if (cur < dur - 0.65) return NO;
+    return (avp.rate < 0.01f || cur >= dur - 0.08);
+}
+
+static void (*orig_mlPlayer_updateTimes)(id, SEL) = NULL;
+static void hook_mlPlayer_updateTimes(id self, SEL _cmd) {
+    if (orig_mlPlayer_updateTimes) orig_mlPlayer_updateTimes(self, _cmd);
+    AVPlayerItem *item = (AVPlayerItem *)YTVGetIvarId(self, "_playerItem");
+    if (![item isKindOfClass:[AVPlayerItem class]]) return;
+
+    double cur = 0.0, dur = 0.0;
+    float rate = 0.0f;
+    int state = 0;
+    if (!YTVIsMLPlayerStuckAtEOF(self, &cur, &dur, &rate, &state)) {
+        if (objc_getAssociatedObject(item, kYTVEOFStallTsKey)) {
+            objc_setAssociatedObject(item, kYTVEOFStallTsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return;
+    }
+
+    CFAbsoluteTime nowTs = CFAbsoluteTimeGetCurrent();
+    NSNumber *firstTs = objc_getAssociatedObject(item, kYTVEOFStallTsKey);
+    if (!firstTs) {
+        objc_setAssociatedObject(item, kYTVEOFStallTsKey, @(nowTs), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    if ((nowTs - [firstTs doubleValue]) >= 1.2) {
+        objc_setAssociatedObject(item, kYTVEOFStallTsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        YTVLog(@"AutoNext EOF stall recovery (updateTimes state=%d cur=%.2f dur=%.2f rate=%.2f) -> playbackDidReachEnd",
+               state, cur, dur, rate);
+        ((void (*)(id, SEL))objc_msgSend)(self, @selector(playbackDidReachEnd));
+    }
+}
+
+static void (*orig_mlPlayer_rateDidChange)(id, SEL) = NULL;
+static void hook_mlPlayer_rateDidChange(id self, SEL _cmd) {
+    if (orig_mlPlayer_rateDidChange) orig_mlPlayer_rateDidChange(self, _cmd);
+    double cur = 0.0, dur = 0.0;
+    float rate = 0.0f;
+    int state = 0;
+    if (!YTVIsMLPlayerStuckAtEOF(self, &cur, &dur, &rate, &state)) return;
+
+    id item = YTVGetIvarId(self, "_playerItem");
+    __weak id weakSelf = self;
+    __weak id weakItem = item;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        id strongSelf = weakSelf;
+        id strongItem = weakItem;
+        if (!strongSelf || !strongItem) return;
+        if (YTVGetIvarId(strongSelf, "_playerItem") != strongItem) return;
+        double c2 = 0.0, d2 = 0.0;
+        float r2 = 0.0f;
+        int st2 = 0;
+        if (YTVIsMLPlayerStuckAtEOF(strongSelf, &c2, &d2, &r2, &st2)) {
+            YTVLog(@"AutoNext EOF stall recovery (rateDidChange state=%d cur=%.2f dur=%.2f rate=%.2f) -> playbackDidReachEnd",
+                   st2, c2, d2, r2);
+            ((void (*)(id, SEL))objc_msgSend)(strongSelf, @selector(playbackDidReachEnd));
+        }
+    });
+}
+
+static void (*orig_pvc_playbackDidFailWithError)(id, SEL, id) = NULL;
+static void hook_pvc_playbackDidFailWithError(id self, SEL _cmd, id err) {
+    if (orig_pvc_playbackDidFailWithError) orig_pvc_playbackDidFailWithError(self, _cmd, err);
+    id watchVC = YTVFindWatchVCFromPlayerVC(self);
+    if (watchVC) {
+        YTVMaybeAutoSkipOnPlayerError(watchVC);
+    }
+}
+
+static void YTVMaybeAutoSkipOnPlayerError(id watchVC) {
+    if (!watchVC) return;
+    if (YTVGetIvarBool(watchVC, "_connectedToMDX")) return;
+    NSString *curVid = YTVWatchCurrentVideoID(watchVC);
     YTVEnsureAutoNextState();
     BOOL shouldSkip = NO;
     CFAbsoluteTime nowTs = CFAbsoluteTimeGetCurrent();
     @synchronized (gYTVAutoNextLock) {
+        if (curVid && gYTVAutoNextLastErrVid && [curVid isEqualToString:gYTVAutoNextLastErrVid] && (nowTs - gYTVAutoNextLastErrTime) < 2.0) {
+            return;
+        }
         if (gYTVAutoNextTransitionTime > 0 && (nowTs - gYTVAutoNextTransitionTime) < 12.0 && gYTVAutoNextFailCount < 3) {
             gYTVAutoNextFailCount++;
+            gYTVAutoNextLastErrVid = [curVid copy];
+            gYTVAutoNextLastErrTime = nowTs;
             shouldSkip = YES;
         }
     }
-    if (!shouldSkip || YTVGetIvarBool(self, "_connectedToMDX")) return;
+    if (!shouldSkip) return;
 
-    NSString *curVid = YTVWatchCurrentVideoID(self);
     if (curVid) YTVRecordPlayedVideoID(curVid);
-    id videoListVC = YTVGetIvarId(self, "_videoListViewController");
+    id videoListVC = YTVGetIvarId(watchVC, "_videoListViewController");
     id src = nil;
-    id ws = YTVGetIvarId(self, "_watchState");
+    id ws = YTVGetIvarId(watchVC, "_watchState");
     if (ws) src = YTVObjCallId(ws, "source");
 
-    __weak id weakSelf = self;
+    __weak id weakSelf = watchVC;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         id strongSelf = weakSelf;
         if (!strongSelf || !YTVGetIvarId(strongSelf, "_watchState")) return;
@@ -3590,7 +3726,6 @@ static void YTVAutoNextInit(void) {
     Class baseWatch = objc_getClass("YTBaseWatchViewController");
     if (baseWatch) {
         MSHookMessageEx(baseWatch, @selector(playerControllerDidFinishPlaying:), (IMP)hook_baseWatch_didFinishPlaying, (IMP *)&orig_baseWatch_didFinishPlaying);
-        MSHookMessageEx(baseWatch, @selector(showPlayerErrorWithMessage:), (IMP)hook_baseWatch_autoNextErr, (IMP *)&orig_baseWatch_autoNextErr);
     }
     Class ipadWatch = objc_getClass("YTWatchViewController_iPad");
     if (ipadWatch) {
@@ -3605,8 +3740,14 @@ static void YTVAutoNextInit(void) {
     Class pvcCls = objc_getClass("YTPlayerViewController");
     if (pvcCls) {
         MSHookMessageEx(pvcCls, @selector(playerStateDidChangeToPlaying), (IMP)hook_pvc_statePlaying, (IMP *)&orig_pvc_statePlaying);
+        MSHookMessageEx(pvcCls, @selector(playbackDidFailWithError:), (IMP)hook_pvc_playbackDidFailWithError, (IMP *)&orig_pvc_playbackDidFailWithError);
     }
-    YTVLog(@"Hooked single-video & playlist AutoNext on finish (with /youtubei/v1/next fallback)");
+    Class mlCls = objc_getClass("MLPlayer");
+    if (mlCls) {
+        MSHookMessageEx(mlCls, @selector(updateStateAndReportMediaTimes), (IMP)hook_mlPlayer_updateTimes, (IMP *)&orig_mlPlayer_updateTimes);
+        MSHookMessageEx(mlCls, @selector(playerRateDidChange), (IMP)hook_mlPlayer_rateDidChange, (IMP *)&orig_mlPlayer_rateDidChange);
+    }
+    YTVLog(@"Hooked single-video & playlist AutoNext on finish (+ EOF stall & error skip)");
 }
 
 static void (*orig_pvc_loadPlayer)(id, SEL, id, id, id) = NULL;
