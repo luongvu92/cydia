@@ -18,10 +18,10 @@ Description: Vá tìm kiếm giọng nói, cứu video lỗi luồng phát, lọ
  - Thêm nút điều khiển Fullscreen hiện đại: -10s / Phát-Tạm dừng / +10s, chỉnh tốc độ 0.75x–2x, và nút Khóa màn hình chống chạm nhầm.
  - Tự động thêm NSMicrophoneUsageDescription vào Info.plist và bộ chuỗi thoại tiếng Việt khi cài đặt.
 Filename: debs/com.luongvu92.ytvoicefix_1.0.3_iphoneos-arm.deb
-Size: 131014
-MD5sum: 91bac7df50033441d0b041f67bba53a2
-SHA1: 825e757670226e9a3a107c448ea295fe31a0fb9b
-SHA256: e867ec9385277cb15ee69058dc7c2c8df299a56c706a5849abf60dea1801349a
+Size: 131006
+MD5sum: 2eb48d98213b93675baf426673211285
+SHA1: 10ce5935d2f932c3b74f87a7bfa3bb6377edc37f
+SHA256: 2161c5c2e27c28801184db0dd6e69f695284520e0ab863b70167af770725d9aa
 
 Package: com.luongvu92.youtubevi
 Name: YouTube Legacy Tiếng Việt
@@ -41,10 +41,10 @@ Description: Việt hóa hơn 420 chuỗi giao diện cho YouTube v2.0.0 và twe
  - Cài đặt bộ ngôn ngữ tiếng Việt cho TubeReplacer và giao diện TubeReplacerPrefs trong Cài đặt.
  - Tự động sao lưu file gốc (.ytvi_bak) và khôi phục sạch sẽ nếu gỡ cài đặt.
 Filename: debs/com.luongvu92.youtubevi_1.0.0_iphoneos-arm.deb
-Size: 26268
-MD5sum: 0cfa56cd24e716e21063464be922c5f3
-SHA1: 79b60814b2c79a5347693220ab385b3fdd0cde21
-SHA256: 4618f58c95c602e79cc983038df8ab2da8c20403ba0d4d3f86fd13aeb18c1315
+Size: 26264
+MD5sum: df815d951a8aff3b38d9b25d71f7244d
+SHA1: e3e4b4613f70cf50254c288649092225ad4ed185
+SHA256: 1ed0cf5dd008cf552854e14f17508e8ef90586cba994c22f20f1fc3de9b547f4
 
 Package: com.luongvu92.ytkaraoke
 Name: YouTube Karaoke Bolero Preset
@@ -64,14 +64,14 @@ Description: Cấu hình sẵn các danh mục Karaoke Bolero đa kênh (Song ca
  - Đổi nhãn menu sang 'Karaoke Bolero' & thanh tìm kiếm thành 'Tìm bài hát Karaoke...'.
  - Tự động sao lưu cấu hình TubeReplacer cũ và khôi phục lại nếu gỡ gói này.
 Filename: debs/com.luongvu92.ytkaraoke_1.0.0_iphoneos-arm.deb
-Size: 11646
-MD5sum: 8de53428fc0d38772206c69af819bc92
-SHA1: 6d7ea326081252049a3ab192914227659645d605
-SHA256: 2d0d33d6e7760b0476070a8e745533502f6e6b25376732b6020f8478e542d5bb
+Size: 11650
+MD5sum: 500909a41358aab857d40d982b25e5fa
+SHA1: c1a3b9c163425ee1fe9aaad8fd7e7b89af6d8cf5
+SHA256: 658251ee536118cdd1c08c151e46293853d7f3e77c19e0a825ac5fa7fcb94bc8
 
 Package: com.luongvu92.bottomswipehome
 Name: BottomSwipeHome
-Version: 1.0.1
+Version: 1.0.2
 Architecture: iphoneos-arm
 Section: Tweaks
 Priority: optional
@@ -86,11 +86,11 @@ Description: Vuốt từ cạnh dưới lên để mở khóa màn hình khóa v
  - Vuốt từ mép dưới lên (toàn bộ 100% cạnh dưới) ở Màn hình khóa để mở khóa bằng SBLockScreenUnlockRequest.
  - Trong ứng dụng / đa nhiệm: vuốt từ mép dưới lên để thoát về Home ngay lập tức, tắt grabber và xử lý mọi ứng dụng kể cả toàn màn hình.
  - Tắt hoàn toàn cử chỉ mở Trung tâm kiểm soát (Control Center) để tránh xung đột với thao tác vuốt về Home.
-Filename: debs/com.luongvu92.bottomswipehome_1.0.1_iphoneos-arm.deb
-Size: 12838
-MD5sum: a14eae7615f55d012c62bb827de6bc35
-SHA1: 2206c239b52eb33f1f51872895a4ffb99154e7e4
-SHA256: 36b30e4415cbf633ab9c48b6cc5efcfafe2ec0167e9f255429bb712e00301c37
+Filename: debs/com.luongvu92.bottomswipehome_1.0.2_iphoneos-arm.deb
+Size: 14032
+MD5sum: e98b5c661db6c1e042a016413cae03e3
+SHA1: 7ddaa474ea12e685c730366082893acc42ce5eb0
+SHA256: f2cd748641df34aa4d987a4be0d7e3d1b9df1d9b44ae0e5ae0e845cb10065465
 
 Package: com.luongvu92.touchdeadzone
 Name: TouchDeadZone
@@ -110,7 +110,7 @@ Description: Chặn cảm ứng ma / liệt tại các vùng vỡ kính ở tầ
  - Mặc định khi cài mới đặt Enabled = false để an toàn tuyệt đối trên máy bình thường; không ghi đè cấu hình có sẵn khi nâng cấp.
  - Hỗ trợ file tắt khẩn cấp /var/mobile/touchdeadzone_disable và log kiểm tra tọa độ /tmp/tdz_debug.log.
 Filename: debs/com.luongvu92.touchdeadzone_1.0.0_iphoneos-arm.deb
-Size: 13536
-MD5sum: 7148f9042a870cbcc9dd212178696b37
-SHA1: 51cc2d049eae51f8da8ca635ad66f3e2988bf09c
-SHA256: aee96051f99e55ee8d102344c78ba7ffb00c03d79e3725a8b4e606351248a749
+Size: 13542
+MD5sum: 15bedceda4e28a3e2d7d5018e9c8784f
+SHA1: ce8f3523e9707db4fbc40c40b6cad44e52767864
+SHA256: 6a6801a9580eb7ab0a32c517bbb43f911051663912635b9f3c1fe45e7a4ea1e4

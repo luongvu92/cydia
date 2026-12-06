@@ -105,7 +105,7 @@ PACKAGES_META = [
     {
         "id": "com.luongvu92.bottomswipehome",
         "name": "BottomSwipeHome",
-        "version": "1.0.1",
+        "version": "1.0.2",
         "section": "Tweaks",
         "depends": "mobilesubstrate, firmware (>= 10.0), firmware (<< 11.0)",
         "short_desc": "Vuốt từ cạnh dưới lên để mở khóa màn hình khóa và thoát ứng dụng về Home trên iOS 10.",

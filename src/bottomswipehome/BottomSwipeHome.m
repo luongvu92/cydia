@@ -26,14 +26,7 @@
 - (id)_accessibilityFrontMostApplication;
 @end
 
-static id BSHGetIvarId(id obj, const char *ivarName) {
-    if (!obj || !ivarName) return nil;
-    Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
-    if (!iv) return nil;
-    const char *enc = ivar_getTypeEncoding(iv);
-    if (!enc || enc[0] != '@') return nil;
-    return object_getIvar(obj, iv);
-}
+static id BSHUnusedWarningSuppressor __attribute__((unused)) = nil;
 
 static void BSHLog(NSString *fmt, ...) {
     va_list args;
@@ -70,6 +63,32 @@ typedef NS_ENUM(NSInteger, BSHGestureMode) {
 
 static BSHGestureMode gActiveMode = BSHGestureModePassThrough;
 static BOOL gTriggeredThisSwipe = NO;
+static CGPoint gStartLocInWin = {0.0f, 0.0f};
+static int gSwipeEdge = 0; // 0=bottom(-y), 1=top(+y), 2=right(-x), 3=left(+x)
+
+static int BSHDetectClosestEdge(CGPoint pt, CGRect b) {
+    CGFloat w = b.size.width > 1.0f ? b.size.width : 768.0f;
+    CGFloat h = b.size.height > 1.0f ? b.size.height : 1024.0f;
+    CGFloat dBottom = fabsf((float)(h - pt.y));
+    CGFloat dTop    = fabsf((float)pt.y);
+    CGFloat dRight  = fabsf((float)(w - pt.x));
+    CGFloat dLeft   = fabsf((float)pt.x);
+    int edge = 0;
+    CGFloat minD = dBottom;
+    if (dTop < minD) { minD = dTop; edge = 1; }
+    if (dRight < minD) { minD = dRight; edge = 2; }
+    if (dLeft < minD) { edge = 3; }
+    return edge;
+}
+
+static void BSHProjectEdge(int edge, CGPoint v, CGFloat *outInward, CGFloat *outOrtho) {
+    switch (edge) {
+        case 1: *outInward = v.y;  *outOrtho = fabsf((float)v.x); break; // top -> +y
+        case 2: *outInward = -v.x; *outOrtho = fabsf((float)v.y); break; // right -> -x
+        case 3: *outInward = v.x;  *outOrtho = fabsf((float)v.y); break; // left -> +x
+        default: *outInward = -v.y; *outOrtho = fabsf((float)v.x); break; // bottom -> -y
+    }
+}
 
 static BOOL BSHIsScreenLocked(void) {
     Class lsCls = objc_getClass("SBLockScreenManager");
@@ -98,11 +117,6 @@ static BOOL BSHShouldActAsHome(void) {
         }
     }
     return NO;
-}
-
-static BOOL BSHIsInHomeSwipeZone(id ccController, UIGestureRecognizer *gr) {
-    (void)ccController;
-    return (gr != nil && kBSHHomeZoneWidthRatio >= 0.99f);
 }
 
 static void BSHPerformUnlockOrHome(void) {
@@ -208,9 +222,10 @@ static BOOL hook_cc_gestureShouldBegin(id self, SEL _cmd, UIGestureRecognizer *g
 
 static void (*orig_cc_handleGesture)(id, SEL, UIPanGestureRecognizer *) = NULL;
 static void hook_cc_handleGesture(id self, SEL _cmd, UIPanGestureRecognizer *gr) {
-    (void)_cmd;
+    (void)self; (void)_cmd;
     if (!gr) return;
 
+    UIView *win = gr.view;
     UIGestureRecognizerState st = gr.state;
     if (st == UIGestureRecognizerStateBegan) {
         BOOL locked = BSHIsScreenLocked();
@@ -218,7 +233,11 @@ static void hook_cc_handleGesture(id self, SEL _cmd, UIPanGestureRecognizer *gr)
         gTriggeredThisSwipe = NO;
         if (locked || inApp) {
             gActiveMode = BSHGestureModeUnlockOrHome;
-            BSHLog(@"Bottom swipe began (locked=%d inApp=%d)", locked, inApp);
+            gStartLocInWin = win ? [gr locationInView:win] : CGPointZero;
+            CGRect wb = win ? win.bounds : [UIScreen mainScreen].bounds;
+            gSwipeEdge = BSHDetectClosestEdge(gStartLocInWin, wb);
+            BSHLog(@"Bottom swipe began (locked=%d inApp=%d edge=%d start=(%.0f,%.0f) win=%.0fx%.0f)",
+                   locked, inApp, gSwipeEdge, gStartLocInWin.x, gStartLocInWin.y, wb.size.width, wb.size.height);
             return;
         }
         gActiveMode = BSHGestureModePassThrough;
@@ -226,28 +245,39 @@ static void hook_cc_handleGesture(id self, SEL _cmd, UIPanGestureRecognizer *gr)
     }
 
     if (gActiveMode == BSHGestureModeUnlockOrHome) {
-        UIView *v = [self respondsToSelector:@selector(viewForSystemGestureRecognizer:)]
-            ? [self viewForSystemGestureRecognizer:gr]
-            : gr.view;
-        if (!v) v = gr.view;
+        CGPoint loc = win ? [gr locationInView:win] : CGPointZero;
+        CGPoint locDelta = CGPointMake(loc.x - gStartLocInWin.x, loc.y - gStartLocInWin.y);
+        CGPoint trans = win ? [gr translationInView:win] : CGPointZero;
+        CGPoint vel = win ? [gr velocityInView:win] : CGPointZero;
 
-        if (st == UIGestureRecognizerStateChanged || st == UIGestureRecognizerStateEnded) {
-            if (!gTriggeredThisSwipe) {
-                CGPoint trans = v ? [gr translationInView:v] : CGPointZero;
-                CGPoint vel = v ? [gr velocityInView:v] : CGPointZero;
-                BOOL verticalEnough = (fabsf((float)trans.y) >= fabsf((float)trans.x) * 0.70f);
-                BOOL draggedUp = (trans.y <= -24.0f && verticalEnough);
-                BOOL flickedUp = (st == UIGestureRecognizerStateEnded && trans.y <= -10.0f && vel.y < -150.0f && verticalEnough);
-                if (draggedUp || flickedUp) {
-                    gTriggeredThisSwipe = YES;
-                    BSHPerformUnlockOrHome();
-                }
+        CGFloat inLoc = 0.0f, orthoLoc = 0.0f;
+        CGFloat inTrans = 0.0f, orthoTrans = 0.0f;
+        CGFloat inVel = 0.0f, orthoVel = 0.0f;
+        BSHProjectEdge(gSwipeEdge, locDelta, &inLoc, &orthoLoc);
+        BSHProjectEdge(gSwipeEdge, trans, &inTrans, &orthoTrans);
+        BSHProjectEdge(gSwipeEdge, vel, &inVel, &orthoVel);
+
+        CGFloat bestInward = MAX(inLoc, inTrans);
+        CGFloat bestOrtho = (inLoc >= inTrans) ? orthoLoc : orthoTrans;
+        (void)orthoVel;
+
+        if ((st == UIGestureRecognizerStateChanged || st == UIGestureRecognizerStateEnded) && !gTriggeredThisSwipe) {
+            BOOL dirOk = (bestInward >= bestOrtho * 0.45f);
+            BOOL draggedInward = (bestInward >= 10.0f && dirOk);
+            BOOL endedSwipe = (st == UIGestureRecognizerStateEnded && (bestInward >= 3.0f || inVel >= 50.0f) && bestInward >= -4.0f);
+            if (draggedInward || endedSwipe) {
+                gTriggeredThisSwipe = YES;
+                BSHPerformUnlockOrHome();
             }
         }
 
         if (st == UIGestureRecognizerStateEnded ||
             st == UIGestureRecognizerStateCancelled ||
             st == UIGestureRecognizerStateFailed) {
+            if (!gTriggeredThisSwipe) {
+                BSHLog(@"Bottom swipe end NO-TRIG st=%ld edge=%d in=%.1f inVel=%.0f loc=(%.0f,%.0f) trans=(%.1f,%.1f)",
+                       (long)st, gSwipeEdge, bestInward, inVel, loc.x, loc.y, trans.x, trans.y);
+            }
             gActiveMode = BSHGestureModePassThrough;
             gTriggeredThisSwipe = NO;
         }
