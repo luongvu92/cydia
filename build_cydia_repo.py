@@ -61,11 +61,12 @@ PACKAGES_META = [
     {
         "id": "com.luongvu92.ytvoicefix",
         "name": "YouTube Legacy All-in-One Fix",
-        "version": "1.0.5",
+        "version": "1.0.6",
         "section": "Tweaks",
         "depends": "mobilesubstrate, firmware (>= 9.0)",
-        "short_desc": "Vá tìm kiếm giọng nói, cứu video lỗi luồng phát, lọc feed & thêm nút Fullscreen hiện đại cho YouTube v2.0.0.",
+        "short_desc": "Vá tìm kiếm giọng nói, cứu video lỗi luồng phát, tự chuyển bài khi hết, lọc feed & thêm nút Fullscreen cho YouTube v2.0.0.",
         "highlights": [
+            "Tự động chuyển sang bài tiếp theo khi hết video đơn (Tìm kiếm / Trang chủ / Đề xuất) hoặc danh sách phát lỗi, giữ nguyên chế độ Fullscreen khi tự chuyển và tự bỏ qua video hỏng.",
             "Sửa tìm kiếm giọng nói Google Speech v2 (khởi động mic tức thì, phát lại tiếng 'tích' speak_now khi bấm micro, không mất âm đầu, cắt cuối câu tự nhiên, hỗ trợ tiếng Việt & ngôn ngữ máy).",
             "Cứu các video báo 'Video đã bị xóa' / 'Không có luồng phát' bằng visitorData động + đa client (ANDROID/ANDROID_VR/IOS) + bộ ghép AdaptiveHLS cục bộ + hỗ trợ phiên đăng nhập YouTube + giảm spam rate-limit và hiển thị đúng lý do khi YouTube yêu cầu xác minh robot.",
             "Lọc item lỗi/đã xóa trên bảng tin, giữ nút phân trang, gỡ mục 'Trực tiếp' bị lỗi, vá crash openURL:nil.",
@@ -561,7 +562,7 @@ Kho lưu trữ Cydia/APT mã nguồn mở dành cho các thiết bị jailbreak 
 async def _usb_connect():
     devs = [d for d in await list_devices() if d.connection_type == "USB"]
     if not devs:
-        raise RuntimeError("No USB iPad connected!")
+        return None
     sock = await devs[0].connect(22)
     if hasattr(sock, "setblocking"):
         sock.setblocking(True)
@@ -586,9 +587,17 @@ def main():
     ssh = paramiko.SSHClient()
     ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     sock = asyncio.run(_usb_connect())
-    t = paramiko.Transport(sock)
-    t.connect(username="root", password="alpine")
-    ssh._transport = t
+    if sock is not None:
+        print("Connected SSH over USB usbmux")
+        t = paramiko.Transport(sock)
+        t.connect(username="root", password="alpine")
+        ssh._transport = t
+    else:
+        wifi_host = os.environ.get("YTV_SSH_HOST", "").strip()
+        if not wifi_host:
+            raise RuntimeError("No USB iPad connected and YTV_SSH_HOST is not set!")
+        print(f"Connected SSH over Wi-Fi {wifi_host}")
+        ssh.connect(wifi_host, port=22, username="root", password="alpine", timeout=10)
 
     vi_dict = extract_vi_strings()
     tr_locale_dir = os.path.join(SCRATCH, "tr_locale_cache")

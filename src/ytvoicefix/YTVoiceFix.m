@@ -3166,9 +3166,456 @@ static void hook_mlPlayer_play(id self, SEL _cmd) {
     }
 }
 
+static id gYTVAutoNextLock = nil;
+static NSMutableArray *gYTVRecentVideoIDs = nil;
+static NSString *gYTVAutoNextPendingForVid = nil;
+static CFAbsoluteTime gYTVAutoNextLastTriggerTime = 0;
+static CFAbsoluteTime gYTVAutoNextTransitionTime = 0;
+static NSInteger gYTVAutoNextFailCount = 0;
+static NSURLSession *gYTVAutoNextSession = nil;
+
+static void YTVEnsureAutoNextState(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        gYTVAutoNextLock = [[NSObject alloc] init];
+        gYTVRecentVideoIDs = [[NSMutableArray alloc] init];
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 8.0;
+        gYTVAutoNextSession = [NSURLSession sessionWithConfiguration:cfg];
+    });
+}
+
+static BOOL YTVGetIvarBool(id obj, const char *name) {
+    if (!obj || !name) return NO;
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), name);
+    if (!iv) return NO;
+    const uint8_t *base = (const uint8_t *)(__bridge void *)obj;
+    return (*(const char *)(base + ivar_getOffset(iv))) != 0;
+}
+
+static void YTVRecordPlayedVideoID(NSString *vid) {
+    if (![vid isKindOfClass:[NSString class]] || [vid length] == 0) return;
+    YTVEnsureAutoNextState();
+    @synchronized (gYTVAutoNextLock) {
+        [gYTVRecentVideoIDs removeObject:vid];
+        [gYTVRecentVideoIDs addObject:[vid copy]];
+        while ([gYTVRecentVideoIDs count] > 24) {
+            [gYTVRecentVideoIDs removeObjectAtIndex:0];
+        }
+    }
+}
+
+static BOOL YTVIsRecentVideoID(NSString *vid) {
+    if (![vid isKindOfClass:[NSString class]] || [vid length] == 0) return NO;
+    YTVEnsureAutoNextState();
+    @synchronized (gYTVAutoNextLock) {
+        return [gYTVRecentVideoIDs containsObject:vid];
+    }
+}
+
+static NSString *YTVWatchCurrentVideoID(id watchVC) {
+    if (!watchVC) return nil;
+    id ws = YTVGetIvarId(watchVC, "_watchState");
+    NSString *vid = YTVObjCallId(ws, "videoID");
+    if ([vid isKindOfClass:[NSString class]] && [vid length] > 0) return vid;
+    id v = YTVGetIvarId(watchVC, "_video");
+    vid = YTVObjCallId(v, "ID");
+    return ([vid isKindOfClass:[NSString class]] && [vid length] > 0) ? vid : nil;
+}
+
+static NSUInteger YTVVideoListEntryCount(id videoListVC) {
+    if (!videoListVC) return 0;
+    id list = YTVGetIvarId(videoListVC, "_videoList");
+    if (!list) return 0;
+    if ([list respondsToSelector:@selector(count)]) {
+        return ((NSUInteger (*)(id, SEL))objc_msgSend)(list, @selector(count));
+    }
+    return 0;
+}
+
+static NSString *YTVPickNextVideoIDFromSuggestions(id watchVC, NSString *curVid, NSString **outTitle) {
+    if (outTitle) *outTitle = nil;
+    if (!watchVC) return nil;
+    Class ytVideoCls = objc_getClass("YTVideo");
+    const char *detailsIvars[] = { "_videoDetailsViewController", "_descriptionDetailsViewController" };
+    NSString *fallbackVid = nil;
+    NSString *fallbackTitle = nil;
+
+    for (size_t k = 0; k < 2; k++) {
+        id detailsVC = YTVGetIvarId(watchVC, detailsIvars[k]);
+        if (!detailsVC) continue;
+        id sugg = YTVGetIvarId(detailsVC, "_suggestionsController");
+        if (!sugg) continue;
+        id entries = YTVGetIvarId(sugg, "_entries");
+        if (![entries isKindOfClass:[NSArray class]] || [(NSArray *)entries count] == 0) continue;
+
+        for (id entry in (NSArray *)entries) {
+            if (ytVideoCls && ![entry isKindOfClass:ytVideoCls]) continue;
+            NSString *eid = YTVObjCallId(entry, "ID");
+            if (![eid isKindOfClass:[NSString class]] || [eid length] == 0) continue;
+            if (curVid && [eid isEqualToString:curVid]) continue;
+            if (YTVObjCallBool(entry, "isLive")) continue;
+            if ([entry respondsToSelector:@selector(isPlayable)] && !YTVObjCallBool(entry, "isPlayable")) continue;
+
+            NSString *etitle = YTVObjCallId(entry, "title");
+            if (![etitle isKindOfClass:[NSString class]]) etitle = @"";
+            if (!YTVIsRecentVideoID(eid)) {
+                if (outTitle) *outTitle = etitle;
+                return eid;
+            }
+            if (!fallbackVid) {
+                fallbackVid = eid;
+                fallbackTitle = etitle;
+            }
+        }
+    }
+
+    if (fallbackVid) {
+        if (outTitle) *outTitle = fallbackTitle;
+        return fallbackVid;
+    }
+    return nil;
+}
+
+static void YTVCollectCandidateIDsFromNextJSON(id root, NSMutableArray *outIDs) {
+    if (!root || !outIDs) return;
+    NSMutableArray *queue = [NSMutableArray arrayWithObject:root];
+    NSUInteger idx = 0;
+    while (idx < [queue count] && idx < 4000) {
+        id node = queue[idx++];
+        if ([node isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *d = (NSDictionary *)node;
+            NSDictionary *compact = d[@"compactVideoRenderer"];
+            if ([compact isKindOfClass:[NSDictionary class]]) {
+                NSString *vid = compact[@"videoId"];
+                if ([vid isKindOfClass:[NSString class]] && [vid length] > 0 && !compact[@"upcomingEventData"]) {
+                    if (![outIDs containsObject:vid]) [outIDs addObject:vid];
+                }
+            }
+            NSDictionary *panel = d[@"playlistPanelVideoRenderer"];
+            if ([panel isKindOfClass:[NSDictionary class]]) {
+                NSString *vid = panel[@"videoId"];
+                if ([vid isKindOfClass:[NSString class]] && [vid length] > 0) {
+                    if (![outIDs containsObject:vid]) [outIDs addObject:vid];
+                }
+            }
+            NSDictionary *lockup = d[@"lockupViewModel"];
+            if ([lockup isKindOfClass:[NSDictionary class]]) {
+                NSString *cid = lockup[@"contentId"];
+                NSString *ctype = [lockup[@"contentType"] isKindOfClass:[NSString class]] ? lockup[@"contentType"] : @"";
+                BOOL looksVideo = ([ctype length] == 0 || [ctype rangeOfString:@"VIDEO" options:NSCaseInsensitiveSearch].location != NSNotFound);
+                if (looksVideo && [cid isKindOfClass:[NSString class]] && [cid length] == 11) {
+                    if (![outIDs containsObject:cid]) [outIDs addObject:cid];
+                }
+            }
+            for (id val in [d allValues]) {
+                if ([val isKindOfClass:[NSDictionary class]] || [val isKindOfClass:[NSArray class]]) {
+                    [queue addObject:val];
+                }
+            }
+        } else if ([node isKindOfClass:[NSArray class]]) {
+            for (id item in (NSArray *)node) {
+                if ([item isKindOfClass:[NSDictionary class]] || [item isKindOfClass:[NSArray class]]) {
+                    [queue addObject:item];
+                }
+            }
+        }
+    }
+}
+
+static BOOL YTVAdvanceWatchVCToVideoID(id watchVC, NSString *nextVidID, id src, BOOL autoplay, NSString *reasonTag, NSString *titleHint) {
+    if (!watchVC || ![nextVidID isKindOfClass:[NSString class]] || [nextVidID length] == 0) return NO;
+    if (!YTVGetIvarId(watchVC, "_watchState")) {
+        YTVLog(@"AutoNext aborted (%@): watchState already cleared", reasonTag ?: @"?");
+        return NO;
+    }
+
+    Class wsCls = objc_getClass("YTWatchState");
+    SEL wsSel = @selector(watchStateWithVideoID:source:playlistID:videoIndex:);
+    if (!wsCls || ![wsCls respondsToSelector:wsSel]) return NO;
+
+    if (!src) {
+        id curWS = YTVGetIvarId(watchVC, "_watchState");
+        src = YTVObjCallId(curWS, "source");
+    }
+    if (!src) {
+        Class srcCls = objc_getClass("YTSource");
+        if (srcCls && [srcCls respondsToSelector:@selector(sourceWithValue:)]) {
+            src = ((id (*)(id, SEL, int))objc_msgSend)((id)srcCls, @selector(sourceWithValue:), 1);
+        }
+    }
+
+    id nextWS = ((id (*)(id, SEL, id, id, id, NSUInteger))objc_msgSend)((id)wsCls, wsSel, nextVidID, src, nil, 0);
+    if (!nextWS) return NO;
+
+    YTVEnsureAutoNextState();
+    @synchronized (gYTVAutoNextLock) {
+        gYTVAutoNextTransitionTime = CFAbsoluteTimeGetCurrent();
+    }
+    YTVRecordPlayedVideoID(nextVidID);
+
+    YTVLog(@"AutoNext [%@] -> vid=%@ autoplay=%d title=%@",
+           reasonTag ?: @"finish", nextVidID, autoplay, titleHint ?: @"");
+    ((void (*)(id, SEL, id, BOOL))objc_msgSend)(watchVC, @selector(setWatchState:autoplay:), nextWS, autoplay);
+    return YES;
+}
+
+static void YTVFetchNextAndAdvanceWatchVC(id watchVC, NSString *curVid, id src, NSString *reasonTag) {
+    if (!watchVC || [curVid length] == 0) return;
+    YTVEnsureAutoNextState();
+    __weak id weakWatchVC = watchVC;
+    NSURL *url = [NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/next?prettyPrint=false"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 8.0;
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:@"Mozilla/5.0 (iPad; CPU OS 10_3_3 like Mac OS X) AppleWebKit/603.3.8 (KHTML, like Gecko) Version/10.0 Mobile/14G60 Safari/602.1" forHTTPHeaderField:@"User-Agent"];
+
+    NSMutableDictionary *client = [@{
+        @"clientName": @"WEB",
+        @"clientVersion": @"2.20260301.00.00",
+        @"hl": @"vi",
+        @"gl": @"VN"
+    } mutableCopy];
+    NSString *vd = YTVGetVisitorData();
+    if ([vd length] > 0) client[@"visitorData"] = vd;
+    NSDictionary *body = @{
+        @"context": @{ @"client": client },
+        @"videoId": curVid
+    };
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+
+    YTVLog(@"AutoNext fallback querying /youtubei/v1/next for cur=%@", curVid);
+    [[gYTVAutoNextSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if (err || [data length] == 0) {
+            YTVLog(@"AutoNext fallback /next failed cur=%@ err=%@", curVid, err);
+            return;
+        }
+        id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSMutableArray *cands = [NSMutableArray array];
+        YTVCollectCandidateIDsFromNextJSON(json, cands);
+        NSString *chosen = nil;
+        NSString *fallback = nil;
+        for (NSString *cand in cands) {
+            if ([cand isEqualToString:curVid]) continue;
+            if (!YTVIsRecentVideoID(cand)) {
+                chosen = cand;
+                break;
+            }
+            if (!fallback) fallback = cand;
+        }
+        if (!chosen) chosen = fallback;
+        YTVLog(@"AutoNext fallback /next parsed %lu candidates -> chosen=%@",
+               (unsigned long)[cands count], chosen ?: @"(nil)");
+        if (!chosen) return;
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            id strongWatch = weakWatchVC;
+            if (!strongWatch) return;
+            NSString *nowVid = YTVWatchCurrentVideoID(strongWatch);
+            if (nowVid && ![nowVid isEqualToString:curVid]) return;
+            YTVAdvanceWatchVCToVideoID(strongWatch, chosen, src, YES, reasonTag, @"(next-api)");
+        });
+    }] resume];
+}
+
+static BOOL YTVShouldTriggerSingleAutoNext(id watchVC) {
+    if (!watchVC) return NO;
+    if (YTVGetIvarBool(watchVC, "_connectedToMDX")) return NO;
+    id videoListVC = YTVGetIvarId(watchVC, "_videoListViewController");
+    if (videoListVC && YTVVideoListEntryCount(videoListVC) > 1) return NO;
+    return ([YTVWatchCurrentVideoID(watchVC) length] > 0);
+}
+
+static void YTVScheduleAutoNextForWatchVC(id watchVC, NSString *curVid, id src, NSString *reasonTag) {
+    if (!watchVC || [curVid length] == 0) return;
+    YTVRecordPlayedVideoID(curVid);
+    __weak id weakWatchVC = watchVC;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id strongWatch = weakWatchVC;
+        if (!strongWatch) return;
+        NSString *nowVid = YTVWatchCurrentVideoID(strongWatch);
+        if (nowVid && ![nowVid isEqualToString:curVid]) return;
+        NSString *title = nil;
+        NSString *nextVid = YTVPickNextVideoIDFromSuggestions(strongWatch, curVid, &title);
+        if ([nextVid length] > 0) {
+            YTVAdvanceWatchVCToVideoID(strongWatch, nextVid, src, YES, reasonTag, title);
+        } else {
+            YTVFetchNextAndAdvanceWatchVC(strongWatch, curVid, src, reasonTag);
+        }
+    });
+}
+
+static void (*orig_baseWatch_didFinishPlaying)(id, SEL, id) = NULL;
+static void hook_baseWatch_didFinishPlaying(id self, SEL _cmd, id pvc) {
+    NSString *curVid = YTVWatchCurrentVideoID(self);
+    id oldWS = YTVGetIvarId(self, "_watchState");
+    id videoListVC = YTVGetIvarId(self, "_videoListViewController");
+    BOOL mdx = YTVGetIvarBool(self, "_connectedToMDX");
+    NSUInteger plCount = videoListVC ? YTVVideoListEntryCount(videoListVC) : 0;
+
+    if (curVid) YTVRecordPlayedVideoID(curVid);
+
+    if (orig_baseWatch_didFinishPlaying) {
+        orig_baseWatch_didFinishPlaying(self, _cmd, pvc);
+    }
+
+    if (mdx) return;
+    id newWS = YTVGetIvarId(self, "_watchState");
+    if (newWS && newWS != oldWS) {
+        id nvid = YTVObjCallId(newWS, "videoID");
+        YTVLog(@"AutoNext native playlist advanced -> vid=%@", nvid ?: @"?");
+        YTVEnsureAutoNextState();
+        @synchronized (gYTVAutoNextLock) {
+            gYTVAutoNextTransitionTime = CFAbsoluteTimeGetCurrent();
+        }
+        return;
+    }
+
+    if (videoListVC && plCount > 1) {
+        YTVLog(@"AutoNext playlist finished (count=%lu, loop off)", (unsigned long)plCount);
+        return;
+    }
+
+    if ([curVid length] == 0) return;
+
+    YTVEnsureAutoNextState();
+    CFAbsoluteTime nowTs = CFAbsoluteTimeGetCurrent();
+    @synchronized (gYTVAutoNextLock) {
+        if ((nowTs - gYTVAutoNextLastTriggerTime) < 1.5 && [gYTVAutoNextPendingForVid isEqualToString:curVid]) {
+            return;
+        }
+        gYTVAutoNextPendingForVid = [curVid copy];
+        gYTVAutoNextLastTriggerTime = nowTs;
+    }
+
+    id src = YTVObjCallId(oldWS, "source");
+    YTVScheduleAutoNextForWatchVC(self, curVid, src, videoListVC ? @"single-pl-fallback" : @"finish");
+}
+
+static BOOL (*orig_watchIPad_shouldExitFS)(id, SEL) = NULL;
+static BOOL hook_watchIPad_shouldExitFS(id self, SEL _cmd) {
+    BOOL orig = orig_watchIPad_shouldExitFS ? orig_watchIPad_shouldExitFS(self, _cmd) : YES;
+    if (!orig) return NO;
+    if (YTVShouldTriggerSingleAutoNext(self)) {
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL (*orig_watchIPhone_shouldExitFS)(id, SEL) = NULL;
+static BOOL hook_watchIPhone_shouldExitFS(id self, SEL _cmd) {
+    BOOL orig = orig_watchIPhone_shouldExitFS ? orig_watchIPhone_shouldExitFS(self, _cmd) : YES;
+    if (!orig) return NO;
+    if (YTVShouldTriggerSingleAutoNext(self)) {
+        return NO;
+    }
+    return YES;
+}
+
+static void (*orig_watchIPad_didPressNext)(id, SEL) = NULL;
+static void hook_watchIPad_didPressNext(id self, SEL _cmd) {
+    id oldWS = YTVGetIvarId(self, "_watchState");
+    NSString *curVid = YTVWatchCurrentVideoID(self);
+    if (orig_watchIPad_didPressNext) orig_watchIPad_didPressNext(self, _cmd);
+    if (YTVGetIvarBool(self, "_connectedToMDX")) return;
+    id newWS = YTVGetIvarId(self, "_watchState");
+    if (newWS == oldWS && YTVShouldTriggerSingleAutoNext(self) && [curVid length] > 0) {
+        id src = YTVObjCallId(oldWS, "source");
+        YTVScheduleAutoNextForWatchVC(self, curVid, src, @"next-btn");
+    }
+}
+
+static void (*orig_watchIPhone_didPressNext)(id, SEL) = NULL;
+static void hook_watchIPhone_didPressNext(id self, SEL _cmd) {
+    id oldWS = YTVGetIvarId(self, "_watchState");
+    NSString *curVid = YTVWatchCurrentVideoID(self);
+    if (orig_watchIPhone_didPressNext) orig_watchIPhone_didPressNext(self, _cmd);
+    if (YTVGetIvarBool(self, "_connectedToMDX")) return;
+    id newWS = YTVGetIvarId(self, "_watchState");
+    if (newWS == oldWS && YTVShouldTriggerSingleAutoNext(self) && [curVid length] > 0) {
+        id src = YTVObjCallId(oldWS, "source");
+        YTVScheduleAutoNextForWatchVC(self, curVid, src, @"next-btn");
+    }
+}
+
+static void (*orig_pvc_statePlaying)(id, SEL) = NULL;
+static void hook_pvc_statePlaying(id self, SEL _cmd) {
+    if (orig_pvc_statePlaying) orig_pvc_statePlaying(self, _cmd);
+    YTVEnsureAutoNextState();
+    @synchronized (gYTVAutoNextLock) {
+        gYTVAutoNextFailCount = 0;
+    }
+}
+
+static void (*orig_baseWatch_autoNextErr)(id, SEL, id) = NULL;
+static void hook_baseWatch_autoNextErr(id self, SEL _cmd, id msg) {
+    if (orig_baseWatch_autoNextErr) orig_baseWatch_autoNextErr(self, _cmd, msg);
+    YTVEnsureAutoNextState();
+    BOOL shouldSkip = NO;
+    CFAbsoluteTime nowTs = CFAbsoluteTimeGetCurrent();
+    @synchronized (gYTVAutoNextLock) {
+        if (gYTVAutoNextTransitionTime > 0 && (nowTs - gYTVAutoNextTransitionTime) < 12.0 && gYTVAutoNextFailCount < 3) {
+            gYTVAutoNextFailCount++;
+            shouldSkip = YES;
+        }
+    }
+    if (!shouldSkip || YTVGetIvarBool(self, "_connectedToMDX")) return;
+
+    NSString *curVid = YTVWatchCurrentVideoID(self);
+    if (curVid) YTVRecordPlayedVideoID(curVid);
+    id videoListVC = YTVGetIvarId(self, "_videoListViewController");
+    id src = nil;
+    id ws = YTVGetIvarId(self, "_watchState");
+    if (ws) src = YTVObjCallId(ws, "source");
+
+    __weak id weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        id strongSelf = weakSelf;
+        if (!strongSelf || !YTVGetIvarId(strongSelf, "_watchState")) return;
+        NSString *nowVid = YTVWatchCurrentVideoID(strongSelf);
+        if (curVid && nowVid && ![nowVid isEqualToString:curVid]) return;
+        if (videoListVC && YTVVideoListEntryCount(videoListVC) > 1 && [videoListVC respondsToSelector:@selector(hasNextVideo)] && YTVObjCallBool(videoListVC, "hasNextVideo")) {
+            YTVLog(@"AutoNext skipping failed playlist item vid=%@", curVid ?: @"?");
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(videoListVC, @selector(playNextWithAutoplay:), YES);
+        } else if ([curVid length] > 0) {
+            YTVLog(@"AutoNext skipping failed video vid=%@", curVid);
+            YTVScheduleAutoNextForWatchVC(strongSelf, curVid, src, @"skip-error");
+        }
+    });
+}
+
+static void YTVAutoNextInit(void) {
+    YTVEnsureAutoNextState();
+    Class baseWatch = objc_getClass("YTBaseWatchViewController");
+    if (baseWatch) {
+        MSHookMessageEx(baseWatch, @selector(playerControllerDidFinishPlaying:), (IMP)hook_baseWatch_didFinishPlaying, (IMP *)&orig_baseWatch_didFinishPlaying);
+        MSHookMessageEx(baseWatch, @selector(showPlayerErrorWithMessage:), (IMP)hook_baseWatch_autoNextErr, (IMP *)&orig_baseWatch_autoNextErr);
+    }
+    Class ipadWatch = objc_getClass("YTWatchViewController_iPad");
+    if (ipadWatch) {
+        MSHookMessageEx(ipadWatch, @selector(shouldExitFullscreenOnFinish), (IMP)hook_watchIPad_shouldExitFS, (IMP *)&orig_watchIPad_shouldExitFS);
+        MSHookMessageEx(ipadWatch, @selector(didPressNext), (IMP)hook_watchIPad_didPressNext, (IMP *)&orig_watchIPad_didPressNext);
+    }
+    Class iphoneWatch = objc_getClass("YTWatchViewController_iPhone");
+    if (iphoneWatch) {
+        MSHookMessageEx(iphoneWatch, @selector(shouldExitFullscreenOnFinish), (IMP)hook_watchIPhone_shouldExitFS, (IMP *)&orig_watchIPhone_shouldExitFS);
+        MSHookMessageEx(iphoneWatch, @selector(didPressNext), (IMP)hook_watchIPhone_didPressNext, (IMP *)&orig_watchIPhone_didPressNext);
+    }
+    Class pvcCls = objc_getClass("YTPlayerViewController");
+    if (pvcCls) {
+        MSHookMessageEx(pvcCls, @selector(playerStateDidChangeToPlaying), (IMP)hook_pvc_statePlaying, (IMP *)&orig_pvc_statePlaying);
+    }
+    YTVLog(@"Hooked single-video & playlist AutoNext on finish (with /youtubei/v1/next fallback)");
+}
+
 static void (*orig_pvc_loadPlayer)(id, SEL, id, id, id) = NULL;
 static void hook_pvc_loadPlayer(id self, SEL _cmd, id data, id video, id cpn) {
     gYTVPlaybackRate = 1.0f;
+    NSString *vid = YTVObjCallId(video, "ID");
+    if ([vid isKindOfClass:[NSString class]] && [vid length] > 0) {
+        YTVRecordPlayedVideoID(vid);
+    }
     id ovc = YTVGetIvarId(self, "_videoPlayerOverlayViewController");
     UIView *ov = [ovc respondsToSelector:@selector(videoPlayerOverlayView)] ? [ovc videoPlayerOverlayView] : nil;
     YTVFullscreenControlsHolder *h = ov ? objc_getAssociatedObject(ov, kYTVFSControlsKey) : nil;
@@ -3216,6 +3663,7 @@ static void YTVFullscreenControlsInit(void) {
         MSHookMessageEx(pvcCls, @selector(loadPlayerWithData:video:CPN:), (IMP)hook_pvc_loadPlayer, (IMP *)&orig_pvc_loadPlayer);
     }
 
+    YTVAutoNextInit();
     YTVLog(@"Hooked modern YouTube fullscreen player controls (-10s/Play/+10s/Speed/Lock)");
 }
 

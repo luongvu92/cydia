@@ -1,6 +1,6 @@
 Package: com.luongvu92.ytvoicefix
 Name: YouTube Legacy All-in-One Fix
-Version: 1.0.5
+Version: 1.0.6
 Architecture: iphoneos-arm
 Section: Tweaks
 Priority: optional
@@ -11,17 +11,18 @@ Depends: mobilesubstrate, firmware (>= 9.0)
 Homepage: https://luongvu92.github.io/cydia/
 Depiction: https://luongvu92.github.io/cydia/depictions/com.luongvu92.ytvoicefix/
 Icon: https://luongvu92.github.io/cydia/CydiaIcon.png
-Description: Vá tìm kiếm giọng nói, cứu video lỗi luồng phát, lọc feed & thêm nút Fullscreen hiện đại cho YouTube v2.0.0.
+Description: Vá tìm kiếm giọng nói, cứu video lỗi luồng phát, tự chuyển bài khi hết, lọc feed & thêm nút Fullscreen cho YouTube v2.0.0.
+ - Tự động chuyển sang bài tiếp theo khi hết video đơn (Tìm kiếm / Trang chủ / Đề xuất) hoặc danh sách phát lỗi, giữ nguyên chế độ Fullscreen khi tự chuyển và tự bỏ qua video hỏng.
  - Sửa tìm kiếm giọng nói Google Speech v2 (khởi động mic tức thì, phát lại tiếng 'tích' speak_now khi bấm micro, không mất âm đầu, cắt cuối câu tự nhiên, hỗ trợ tiếng Việt & ngôn ngữ máy).
  - Cứu các video báo 'Video đã bị xóa' / 'Không có luồng phát' bằng visitorData động + đa client (ANDROID/ANDROID_VR/IOS) + bộ ghép AdaptiveHLS cục bộ + hỗ trợ phiên đăng nhập YouTube + giảm spam rate-limit và hiển thị đúng lý do khi YouTube yêu cầu xác minh robot.
  - Lọc item lỗi/đã xóa trên bảng tin, giữ nút phân trang, gỡ mục 'Trực tiếp' bị lỗi, vá crash openURL:nil.
  - Thêm nút điều khiển Fullscreen hiện đại: -10s / Phát-Tạm dừng / +10s, chỉnh tốc độ 0.75x–2x, và nút Khóa màn hình chống chạm nhầm.
  - Tự động thêm NSMicrophoneUsageDescription vào Info.plist và bộ chuỗi thoại tiếng Việt khi cài đặt.
-Filename: debs/com.luongvu92.ytvoicefix_1.0.5_iphoneos-arm.deb
-Size: 141080
-MD5sum: f1b184a3337f3e4673d29b80a17f4d82
-SHA1: 87fd9cecb397187b037eeba55b68a3ca29f5e889
-SHA256: 813027968b5c4e090f59df5ddcfdc5c4c10663aad31a9287c0413d71ae851dba
+Filename: debs/com.luongvu92.ytvoicefix_1.0.6_iphoneos-arm.deb
+Size: 158064
+MD5sum: bd5b45bd9783b3651494ab2744c40ad0
+SHA1: bc0d9b7bab5532e1fdf7c90d46ca54338894e8ae
+SHA256: 7579b0e092a83a49f94f2d75482be5acaea9a695d5775a9f4423eee914d49fc5
 
 Package: com.luongvu92.youtubevi
 Name: YouTube Legacy Tiếng Việt
@@ -41,10 +42,10 @@ Description: Việt hóa hơn 420 chuỗi giao diện cho YouTube v2.0.0 và twe
  - Cài đặt bộ ngôn ngữ tiếng Việt cho TubeReplacer và giao diện TubeReplacerPrefs trong Cài đặt.
  - Tự động sao lưu file gốc (.ytvi_bak) và khôi phục sạch sẽ nếu gỡ cài đặt.
 Filename: debs/com.luongvu92.youtubevi_1.0.0_iphoneos-arm.deb
-Size: 26260
-MD5sum: 9ba039b5d137be315d6251f134d9e129
-SHA1: b7a5aaf32778f120a3b946ff95884ddcda300ae3
-SHA256: 29bb083377dd92d3ca5bb371458555b87b9019c3319beb747d78d7b123810d98
+Size: 26264
+MD5sum: 6afbdf2540af635e3c422841a07ac6ec
+SHA1: df239fdde052c1324999cd49dcae4ec0edac494c
+SHA256: d92569a9f88eeaa846c6f8fbd3dc1e8a7ee312758c10cad904d080f41ec44ac6
 
 Package: com.luongvu92.ytkaraoke
 Name: YouTube Karaoke Bolero Preset
@@ -65,9 +66,9 @@ Description: Cấu hình sẵn các danh mục Karaoke Bolero đa kênh (Song ca
  - Tự động sao lưu cấu hình TubeReplacer cũ và khôi phục lại nếu gỡ gói này.
 Filename: debs/com.luongvu92.ytkaraoke_1.0.0_iphoneos-arm.deb
 Size: 11642
-MD5sum: b0f6cb021c16e4bc5f644806ab0093b5
-SHA1: c3b4b57466a3c17d8190c8a1c584b6b7d0104ea9
-SHA256: b9c09e10f4506f80e43f68bbc049f002fd19f8338f49d919027aa3770ac68e68
+MD5sum: 9349f9a8ee44bdd7fe8cca099bd0d667
+SHA1: bebd7c99c6eeece02b1dbf0ccc330ec8f9b12bd4
+SHA256: ac54dce46071052920d4c615cfc87487d36e6b17cc99e78a74ca6edde6d4c454
 
 Package: com.luongvu92.bottomswipehome
 Name: BottomSwipeHome
@@ -89,10 +90,10 @@ Description: Vuốt từ cạnh dưới lên để mở khóa màn hình khóa v
  - Trong ứng dụng / đa nhiệm: vuốt từ mép dưới lên để thoát về Home ngay lập tức, tắt grabber và xử lý mọi ứng dụng kể cả toàn màn hình.
  - Tắt hoàn toàn cử chỉ mở Trung tâm kiểm soát (Control Center) để tránh xung đột với thao tác vuốt về Home.
 Filename: debs/com.luongvu92.bottomswipehome_1.0.5_iphoneos-arm.deb
-Size: 16842
-MD5sum: da8e82a72dfa381fb0a637d547cb31cd
-SHA1: 41ff707dc11b32dc9c083516c88fe94446e8eb72
-SHA256: 1e979f247130ac8061f2d5cefdfdbf6e1e03d8f5dc57ab000b6c35d6ba0ae9d6
+Size: 16848
+MD5sum: 544acfa644049be6995dcb861afaceb5
+SHA1: 7a13690c8242d5d1101b220ac8c5b77b7cb5036c
+SHA256: 1a931068df99ee0fca7afbdcdbc331ac5de0ec3ff632984672061c1bc970edfc
 
 Package: com.luongvu92.touchdeadzone
 Name: TouchDeadZone
@@ -112,7 +113,7 @@ Description: Chặn cảm ứng ma / liệt tại các vùng vỡ kính ở tầ
  - Mặc định khi cài mới đặt Enabled = false để an toàn tuyệt đối trên máy bình thường; không ghi đè cấu hình có sẵn khi nâng cấp.
  - Hỗ trợ file tắt khẩn cấp /var/mobile/touchdeadzone_disable và log kiểm tra tọa độ /tmp/tdz_debug.log.
 Filename: debs/com.luongvu92.touchdeadzone_1.0.0_iphoneos-arm.deb
-Size: 13538
-MD5sum: a66acc3f6c681505a72e8fc29b136bae
-SHA1: 5fd7faf79d354cac616bcce6b2089c4a23b5cfa5
-SHA256: c3531f7d7a9cb97f940533e6eaf762a42879983d22a9adf88354dc70239809b8
+Size: 13544
+MD5sum: e8762b155c2b039db3b84b0f7d69d2b7
+SHA1: 2fc0ddcdc46dc60ef3cb330ae68e6af083f25a9b
+SHA256: eb351bca6d2e3c73ec27193be62de400bb2a27d75c750f5f8bec9437c66c4949
