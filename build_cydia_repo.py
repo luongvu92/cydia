@@ -62,11 +62,12 @@ PACKAGES_META = [
     {
         "id": "com.luongvu92.ytvoicefix",
         "name": "YouTube Legacy All-in-One Fix",
-        "version": "1.0.12",
+        "version": "1.0.13",
         "section": "Tweaks",
         "depends": "mobilesubstrate, firmware (>= 9.0)",
         "short_desc": "Vá tìm kiếm giọng nói, cứu video lỗi, giữ tiếng khi khóa/fullscreen, thêm nút phát inline & Màn hình khóa/Trung tâm thông báo an toàn ngoài vùng liệt.",
         "highlights": [
+            "Ẩn mục KÊNH ĐĂNG KÝ trong menu bên trái khi bật cấu hình Karaoke (lọc bỏ kênh đăng ký khỏi danh sách và giữ nguyên mục TÀI KHOẢN), đưa danh mục KARAOKE & NHẠC VIỆT lên ngay dưới TÀI KHOẢN để không bị trôi xuống dưới.",
             "Sửa triệt để Màn hình khóa (bấm Home 1 lần): bỏ thẻ thông báo đè lên trình phát gốc và tự động dời cụm điều khiển + ảnh bìa Màn hình khóa ra hoàn toàn ngoài vùng liệt cảm ứng TouchDeadZone ở mọi hướng xoay; vẫn giữ nguyên thẻ điều khiển nhạc YTSpringBoardMedia (-10s/tua/+10s, Phát-Tạm dừng, Bài trước/Sau, Mở YT, âm lượng) khi vuốt từ Trung tâm thông báo xuống.",
             "Sửa triệt để lỗi văng app & không phát được video khi đăng nhập Google (vá setAuthentication: trên YTStream/MLRemoteStream, tự khởi động TRPOTokenSolver giải mã tham số n/cipher + kèm cookie phiên), đồng thời giữ nguyên giao diện & danh mục Karaoke khi đã đăng nhập.",
             "Thêm bộ nút Bài trước (|<<) / Phát-Tạm dừng / Bài tiếp (>>|) ngay trong trình phát YouTube thường (chưa phóng toàn màn hình) khi mới mở video, tự né vùng liệt cảm ứng.",

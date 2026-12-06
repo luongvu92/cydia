@@ -5724,8 +5724,37 @@ static void hook_guideFeed_updateViews(id self, SEL _cmd, id arg) {
 
 static void (*orig_guideFeed_handleEntries)(id, SEL, id) = NULL;
 static void hook_guideFeed_handleEntries(id self, SEL _cmd, id entries) {
-    if (orig_guideFeed_handleEntries) orig_guideFeed_handleEntries(self, _cmd, entries);
+    id filteredEntries = entries;
+    if (YTVHasKaraokePreset() && [entries isKindOfClass:[NSArray class]]) {
+        Class subCls = objc_getClass("YTSubscription");
+        if (subCls) {
+            NSMutableArray *kept = [NSMutableArray arrayWithCapacity:[(NSArray *)entries count]];
+            for (id entry in (NSArray *)entries) {
+                if (![entry isKindOfClass:subCls]) {
+                    [kept addObject:entry];
+                }
+            }
+            filteredEntries = kept;
+        }
+    }
+    if (orig_guideFeed_handleEntries) orig_guideFeed_handleEntries(self, _cmd, filteredEntries);
     YTVEnsureGuideFeedCategories(self);
+}
+
+static void (*orig_guideFeed_subscriptionDidChange)(id, SEL, id) = NULL;
+static void hook_guideFeed_subscriptionDidChange(id self, SEL _cmd, id note) {
+    if (YTVHasKaraokePreset()) {
+        return;
+    }
+    if (orig_guideFeed_subscriptionDidChange) orig_guideFeed_subscriptionDidChange(self, _cmd, note);
+}
+
+static BOOL (*orig_guideTV_showSubscriptionsSection)(id, SEL) = NULL;
+static BOOL hook_guideTV_showSubscriptionsSection(id self, SEL _cmd) {
+    if (YTVHasKaraokePreset()) {
+        return NO;
+    }
+    return orig_guideTV_showSubscriptionsSection ? orig_guideTV_showSubscriptionsSection(self, _cmd) : NO;
 }
 
 static void (*orig_guideFeed_authDidChange)(id, SEL, id) = NULL;
@@ -5786,6 +5815,11 @@ static void YTVInstallSignedInAndKaraokeHooks(void) {
                            (IMP)hook_guideFeed_handleEntries, (IMP *)&orig_guideFeed_handleEntries);
     YTVHookClassMethodSafe(gf, @selector(authenticationDidChangeWithAuth:),
                            (IMP)hook_guideFeed_authDidChange, (IMP *)&orig_guideFeed_authDidChange);
+    YTVHookClassMethodSafe(gf, @selector(subscriptionDidChangeNotification:),
+                           (IMP)hook_guideFeed_subscriptionDidChange, (IMP *)&orig_guideFeed_subscriptionDidChange);
+    Class gtv = objc_getClass("YTGuideTableView");
+    YTVHookClassMethodSafe(gtv, @selector(showSubscriptionsSection),
+                           (IMP)hook_guideTV_showSubscriptionsSection, (IMP *)&orig_guideTV_showSubscriptionsSection);
 }
 
 __attribute__((constructor))
