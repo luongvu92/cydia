@@ -89,12 +89,12 @@
           <div class="pkg-head">
             <div>
               <h3>BottomSwipeHome</h3>
-              <div class="pkg-id">com.luongvu92.bottomswipehome • v1.0.4</div>
+              <div class="pkg-id">com.luongvu92.bottomswipehome • v1.0.5</div>
             </div>
-            <a class="deb-link" href="debs/com.luongvu92.bottomswipehome_1.0.4_iphoneos-arm.deb">.deb</a>
+            <a class="deb-link" href="debs/com.luongvu92.bottomswipehome_1.0.5_iphoneos-arm.deb">.deb</a>
           </div>
           <p class="pkg-desc">Vuốt từ cạnh dưới lên để mở khóa màn hình khóa và thoát ứng dụng về Home trên iOS 10.</p>
-          <ul><li>Vuốt từ mép dưới lên (toàn bộ 100% cạnh dưới) ở Màn hình khóa để mở khóa (hoặc mở bàn phím mật khẩu sau khi nhấc tay, không trượt nhầm phím gây vô hiệu hóa máy).</li><li>Giữ cử chỉ cạnh dưới luôn hoạt động trên Màn hình khóa qua SBSystemGestureManager &amp; SBDashBoardViewController và cách ly chạm (cancelsTouchesInView).</li><li>Trong ứng dụng / đa nhiệm: vuốt từ mép dưới lên để thoát về Home ngay lập tức, tắt grabber và xử lý mọi ứng dụng kể cả toàn màn hình.</li><li>Tắt hoàn toàn cử chỉ mở Trung tâm kiểm soát (Control Center) để tránh xung đột với thao tác vuốt về Home.</li></ul>
+          <ul><li>Vuốt từ mép dưới lên (toàn bộ 100% cạnh dưới) ở Màn hình khóa để mở khóa trực tiếp khi máy không đặt mật khẩu (hoặc mở bàn phím mật khẩu sau khi nhấc tay nếu có đặt mật khẩu, không gây vô hiệu hóa máy).</li><li>Sửa lỗi iOS 10.3.3 trên máy không mật khẩu khiến unlockWithRequest kẹt ở Màn hình khóa bằng cách gọi trực tiếp unlockUIFromSource với SBUIUnlockOptionsTurnOnScreenFirstKey=@NO khi màn hình đang bật.</li><li>Giữ cử chỉ cạnh dưới luôn hoạt động trên Màn hình khóa qua SBSystemGestureManager &amp; SBDashBoardViewController và cách ly chạm (cancelsTouchesInView).</li><li>Trong ứng dụng / đa nhiệm: vuốt từ mép dưới lên để thoát về Home ngay lập tức, tắt grabber và xử lý mọi ứng dụng kể cả toàn màn hình.</li><li>Tắt hoàn toàn cử chỉ mở Trung tâm kiểm soát (Control Center) để tránh xung đột với thao tác vuốt về Home.</li></ul>
           <div class="compat">Tương thích: iOS 10.0 – 10.3.x (armv7 &amp; arm64).</div>
         </div>
         <div class="pkg">

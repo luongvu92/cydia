@@ -37,6 +37,14 @@
 - (void)_disableSystemGesture:(id)gr withType:(NSUInteger)type;
 - (void)_evaluateEnablement;
 - (id)_accessibilityFrontMostApplication;
+- (id)_lockOutController;
+- (id)lockScreenViewController;
+- (BOOL)screenIsOn;
+- (BOOL)isBlocked;
+- (BOOL)isLockedOut;
+- (BOOL)_isUnlockDisabled;
+- (BOOL)canUIUnlockFromSource:(int)source;
+- (BOOL)canBeDeactivatedForUIUnlockFromSource:(int)source;
 @end
 
 static void BSHLog(NSString *fmt, ...) {
@@ -182,29 +190,35 @@ static void BSHPerformLockScreenSwipeUp(void) {
     }
 
     // No passcode (or already authenticated): unlock directly to Home screen.
-    Class reqCls = objc_getClass("SBLockScreenUnlockRequest");
-    if (reqCls && [ls respondsToSelector:@selector(unlockWithRequest:completion:)]) {
-        id req = [[reqCls alloc] init];
-        if (req) {
-            if ([req respondsToSelector:@selector(setSource:)]) [req setSource:10];
-            if ([req respondsToSelector:@selector(setIntent:)]) [req setIntent:2];
-            if ([req respondsToSelector:@selector(setName:)]) [req setName:@"BSHBottomSwipeUnlock"];
-            [ls unlockWithRequest:req completion:^(BOOL ok) {
-                BSHLog(@"LockScreen unlockWithRequest(10,2) ok=%d uiLocked=%d",
-                       ok, [ls respondsToSelector:@selector(isUILocked)] ? [ls isUILocked] : -1);
-            }];
-            return;
-        }
-    }
+    // Note: SBLockScreenManager unlockWithRequest:completion: hardcodes SBUIUnlockOptionsTurnOnScreenFirstKey=@YES,
+    // which makes unlockUIFromSource: abort when shouldAutoUnlockForSource: is NO (e.g. source 10 on woken screen).
+    // Calling unlockUIFromSource: directly with TurnOnScreenFirstKey=@NO mirrors SBHomeHardwareButtonActions when screenIsOn.
+    id lockOut = [ls respondsToSelector:@selector(_lockOutController)] ? [ls _lockOutController] : nil;
+    id dash = [ls respondsToSelector:@selector(lockScreenViewController)] ? [ls lockScreenViewController] : nil;
+    id bkCls = objc_getClass("SBBacklightController");
+    id bk = (bkCls && [bkCls respondsToSelector:@selector(sharedInstance)]) ? [bkCls sharedInstance] : nil;
+    BOOL screenOn = (bk && [bk respondsToSelector:@selector(screenIsOn)]) ? [bk screenIsOn] : YES;
+    BOOL isBlocked = (lockOut && [lockOut respondsToSelector:@selector(isBlocked)]) ? [lockOut isBlocked] : NO;
+    BOOL isLockedOut = (lockOut && [lockOut respondsToSelector:@selector(isLockedOut)]) ? [lockOut isLockedOut] : NO;
+    BOOL unlockDis = [ls respondsToSelector:@selector(_isUnlockDisabled)] ? [ls _isUnlockDisabled] : NO;
+    int canUI10 = (dash && [dash respondsToSelector:@selector(canUIUnlockFromSource:)]) ? (int)[dash canUIUnlockFromSource:10] : -1;
+    int canUI11 = (dash && [dash respondsToSelector:@selector(canUIUnlockFromSource:)]) ? (int)[dash canUIUnlockFromSource:11] : -1;
+    int canDeact10 = (dash && [dash respondsToSelector:@selector(canBeDeactivatedForUIUnlockFromSource:)]) ? (int)[dash canBeDeactivatedForUIUnlockFromSource:10] : -1;
+    BSHLog(@"LockScreen state: hasPass=%d isAuth=%d screenOn=%d blocked=%d lockedOut=%d dis=%d can10=%d can11=%d deact10=%d",
+           hasPass, isAuth, screenOn, isBlocked, isLockedOut, unlockDis, canUI10, canUI11, canDeact10);
 
+    NSDictionary *opts = @{
+        @"SBUIUnlockOptionsTurnOnScreenFirstKey": @(screenOn ? NO : YES),
+        @"SBUIUnlockOptionsStartFadeInAnimation": @NO
+    };
     BOOL unlocked = NO;
     if ([ls respondsToSelector:@selector(unlockUIFromSource:withOptions:)]) {
-        unlocked = [ls unlockUIFromSource:10 withOptions:@{@"SBUIUnlockOptionsTurnOnScreenFirstKey": @YES}];
+        unlocked = [ls unlockUIFromSource:10 withOptions:opts];
+        if (!unlocked && BSHIsScreenLocked()) {
+            unlocked = [ls unlockUIFromSource:11 withOptions:opts];
+        }
     }
-    if (!unlocked && BSHIsScreenLocked() && [ls respondsToSelector:@selector(noteMenuButtonSinglePress)]) {
-        [ls noteMenuButtonSinglePress];
-    }
-    BSHLog(@"LockScreen fallback unlock -> ok=%d uiLocked=%d",
+    BSHLog(@"LockScreen unlockUIFromSource -> ok=%d uiLocked=%d",
            unlocked, [ls respondsToSelector:@selector(isUILocked)] ? [ls isUILocked] : -1);
 }
 
@@ -446,6 +460,6 @@ static void BottomSwipeHomeInit(void) {
             MSHookMessageEx(db, @selector(isSystemGesturePermittedForPresentingController:), (IMP)hook_db_isSysGesturePermitted, (IMP *)&orig_db_isSysGesturePermitted);
         }
 
-        BSHLog(@"Initialized v1.0.4 on SpringBoard (LockScreen-safe Unlock/Passcode + Home swipe)");
+        BSHLog(@"Initialized v1.0.5 on SpringBoard (LockScreen-safe Unlock/Passcode + Home swipe)");
     }
 }

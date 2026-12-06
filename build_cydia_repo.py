@@ -105,12 +105,13 @@ PACKAGES_META = [
     {
         "id": "com.luongvu92.bottomswipehome",
         "name": "BottomSwipeHome",
-        "version": "1.0.4",
+        "version": "1.0.5",
         "section": "Tweaks",
         "depends": "mobilesubstrate, firmware (>= 10.0), firmware (<< 11.0)",
         "short_desc": "Vuốt từ cạnh dưới lên để mở khóa màn hình khóa và thoát ứng dụng về Home trên iOS 10.",
         "highlights": [
-            "Vuốt từ mép dưới lên (toàn bộ 100% cạnh dưới) ở Màn hình khóa để mở khóa (hoặc mở bàn phím mật khẩu sau khi nhấc tay, không trượt nhầm phím gây vô hiệu hóa máy).",
+            "Vuốt từ mép dưới lên (toàn bộ 100% cạnh dưới) ở Màn hình khóa để mở khóa trực tiếp khi máy không đặt mật khẩu (hoặc mở bàn phím mật khẩu sau khi nhấc tay nếu có đặt mật khẩu, không gây vô hiệu hóa máy).",
+            "Sửa lỗi iOS 10.3.3 trên máy không mật khẩu khiến unlockWithRequest kẹt ở Màn hình khóa bằng cách gọi trực tiếp unlockUIFromSource với SBUIUnlockOptionsTurnOnScreenFirstKey=@NO khi màn hình đang bật.",
             "Giữ cử chỉ cạnh dưới luôn hoạt động trên Màn hình khóa qua SBSystemGestureManager & SBDashBoardViewController và cách ly chạm (cancelsTouchesInView).",
             "Trong ứng dụng / đa nhiệm: vuốt từ mép dưới lên để thoát về Home ngay lập tức, tắt grabber và xử lý mọi ứng dụng kể cả toàn màn hình.",
             "Tắt hoàn toàn cử chỉ mở Trung tâm kiểm soát (Control Center) để tránh xung đột với thao tác vuốt về Home.",
