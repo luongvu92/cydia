@@ -1,0 +1,5 @@
+*.o
+*.dylib
+*.bin
+__pycache__/
+!debs/*.deb

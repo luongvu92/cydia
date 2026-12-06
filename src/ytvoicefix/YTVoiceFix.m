@@ -1,0 +1,2428 @@
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#include "CydiaSubstrate.h"
+
+// Declare YouTube's internal classes so ARC generates proper typed calls
+@interface GSKVoiceSearchResult : NSObject
+- (instancetype)initWithRecognitionResult:(NSString *)result confidence:(double)confidence;
+@end
+
+@interface GSKSpeechError : NSError
++ (instancetype)speechErrorForUnableToOpenSession;
++ (instancetype)speechErrorForNetworkTimeout;
++ (instancetype)speechErrorForRecording;
+@end
+
+@interface GSKSpeechRecognizerClient : NSObject
+- (void)setResults:(NSArray *)results;
+- (NSArray *)results;
+@end
+
+@interface NSObject (GIPSpeechDelegateCallbacks)
+- (void)captureDidStart:(id)client;
+- (void)captureDidFinish:(id)client;
+- (void)recognitionWasCanceled:(id)client;
+- (void)recognitionDidComplete:(id)client;
+- (void)recognitionDidFail:(id)client withError:(id)error;
+- (NSString *)locale;
+@end
+
+static id YTVGetIvarId(id obj, const char *ivarName) {
+    if (!obj || !ivarName) return nil;
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
+    if (!iv) return nil;
+    const char *enc = ivar_getTypeEncoding(iv);
+    if (!enc || enc[0] != '@') return nil;
+    return object_getIvar(obj, iv);
+}
+
+static void YTVLog(NSString *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:args];
+    va_end(args);
+    NSLog(@"[YTVoiceFix] %@", msg);
+    NSString *logPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"yt_voice.log"];
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], msg];
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return;
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:logPath];
+    if (!fh) {
+        [data writeToFile:logPath atomically:YES];
+    } else {
+        unsigned long long sz = [fh seekToEndOfFile];
+        if (sz > 65536) {
+            [fh closeFile];
+            [data writeToFile:logPath atomically:YES];
+        } else {
+            [fh writeData:data];
+            [fh closeFile];
+        }
+    }
+}
+
+// Extract raw 16-bit PCM payload from a RIFF WAV file (handles FLLR/junk chunks)
+static NSData *YTVExtractPCMFromWAV(NSData *wavData) {
+    if (!wavData || wavData.length < 44) return nil;
+    const uint8_t *bytes = (const uint8_t *)wavData.bytes;
+    NSUInteger len = wavData.length;
+    if (memcmp(bytes, "RIFF", 4) != 0 || memcmp(bytes + 8, "WAVE", 4) != 0) {
+        return nil;
+    }
+    NSUInteger pos = 12;
+    while (pos + 8 <= len) {
+        uint32_t chunkSize = 0;
+        memcpy(&chunkSize, bytes + pos + 4, 4);
+        if (memcmp(bytes + pos, "data", 4) == 0) {
+            NSUInteger start = pos + 8;
+            NSUInteger avail = (start < len) ? (len - start) : 0;
+            NSUInteger take = (chunkSize > 0 && chunkSize < avail) ? chunkSize : avail;
+            if (take == 0) return nil;
+            return [NSData dataWithBytes:(bytes + start) length:take];
+        }
+        NSUInteger step = 8 + (NSUInteger)chunkSize + (chunkSize & 1);
+        if (step < 8 || pos + step > len) break;
+        pos += step;
+    }
+    return nil;
+}
+
+// Clean 16kHz 16-bit mono PCM: preserve leading syllables, suppress sub-85Hz rumble, normalize softly
+static NSData *YTVCleanAndTrimPCM(NSData *pcmData, NSTimeInterval firstSpeech, NSTimeInterval lastSpeech, BOOL hasSpeech) {
+    if (!pcmData || pcmData.length < 3200) return pcmData;
+    const int16_t *src = (const int16_t *)pcmData.bytes;
+    NSUInteger totalSamples = pcmData.length / sizeof(int16_t);
+    if (totalSamples < 1600) return pcmData;
+
+    NSUInteger startSample = 0;
+    NSUInteger endSample = totalSamples;
+    if (hasSpeech && firstSpeech >= 0.0 && lastSpeech >= firstSpeech) {
+        // Keep everything from 0.0s whenever speech started within the first second
+        double sSec = (firstSpeech <= 1.0) ? 0.0 : (firstSpeech - 0.55);
+        if (sSec < 0.0) sSec = 0.0;
+        double eSec = lastSpeech + 0.55;
+        double maxSec = (double)totalSamples / 16000.0;
+        if (eSec > maxSec) eSec = maxSec;
+        NSUInteger candStart = (NSUInteger)(sSec * 16000.0);
+        NSUInteger candEnd = (NSUInteger)(eSec * 16000.0);
+        if (candEnd <= totalSamples && candEnd > candStart + 3200) {
+            startSample = candStart;
+            endSample = candEnd;
+        }
+    }
+
+    NSUInteger outSamples = endSample - startSample;
+    float *hp = (float *)malloc(outSamples * sizeof(float));
+    if (!hp) {
+        return [NSData dataWithBytes:(src + startSample) length:outSamples * sizeof(int16_t)];
+    }
+
+    // Gentle 1st-order DC + ~85Hz high-pass filter (alpha = 0.968 @ 16kHz)
+    float prevX = (float)src[startSample];
+    float prevY = 0.0f;
+    float peakAbs = 0.0f;
+    const float alpha = 0.968f;
+    for (NSUInteger i = 0; i < outSamples; i++) {
+        float x = (float)src[startSample + i];
+        float y = alpha * (prevY + x - prevX);
+        prevX = x;
+        prevY = y;
+        hp[i] = y;
+        float a = fabsf(y);
+        if (a > peakAbs) peakAbs = a;
+    }
+
+    float gain = 1.0f;
+    if (peakAbs > 350.0f && peakAbs < 11000.0f) {
+        gain = fminf(2.6f, 18000.0f / peakAbs);
+    } else if (peakAbs > 30000.0f) {
+        gain = 29500.0f / peakAbs;
+    }
+
+    NSMutableData *outData = [NSMutableData dataWithLength:outSamples * sizeof(int16_t)];
+    int16_t *dst = (int16_t *)outData.mutableBytes;
+    const NSUInteger fadeLen = (outSamples > 160) ? 32 : 0;
+    for (NSUInteger i = 0; i < outSamples; i++) {
+        float v = hp[i] * gain;
+        if (fadeLen > 0) {
+            if (i < fadeLen) {
+                v *= (float)i / (float)fadeLen;
+            } else if (i >= outSamples - fadeLen) {
+                v *= (float)(outSamples - 1 - i) / (float)fadeLen;
+            }
+        }
+        if (v > 32767.0f) v = 32767.0f;
+        if (v < -32767.0f) v = -32767.0f;
+        dst[i] = (int16_t)lrintf(v);
+    }
+    free(hp);
+    return outData;
+}
+
+typedef NS_ENUM(NSInteger, YTVState) {
+    YTVStateIdle = 0,
+    YTVStateCapturing = 1,
+    YTVStateRecognizing = 2,
+};
+
+@interface YTVoiceSession : NSObject
+@property (nonatomic, assign) YTVState state;
+@property (nonatomic, weak) id client;
+@property (nonatomic, weak) id delegate;
+@property (nonatomic, strong) AVAudioRecorder *recorder;
+@property (nonatomic, strong) NSTimer *meterTimer;
+@property (nonatomic, strong) NSURLSessionDataTask *uploadTask;
+@property (nonatomic, strong) NSURL *wavURL;
+@property (nonatomic, strong) NSArray *lastResults;
+@property (nonatomic, assign) NSTimeInterval elapsed;
+@property (nonatomic, assign) NSTimeInterval silenceDuration;
+@property (nonatomic, assign) NSTimeInterval pendingSpeechTime;
+@property (nonatomic, assign) NSTimeInterval firstSpeechTime;
+@property (nonatomic, assign) NSTimeInterval lastSpeechTime;
+@property (nonatomic, assign) float noiseFloorDb;
+@property (nonatomic, assign) float peakSpeechAvgDb;
+@property (nonatomic, assign) NSInteger floorSamples;
+@property (nonatomic, assign) NSInteger speechFrames;
+@property (nonatomic, assign) NSInteger consecutiveVoiced;
+@property (nonatomic, assign) BOOL hasHeardSpeech;
+@property (nonatomic, assign) float smoothedLevel;
+@property (nonatomic, copy) NSString *languageCode;
+@property (nonatomic, assign) BOOL canceled;
+@end
+
+static void YTVWarmAudioSessionForRecord(void) {
+    AVAudioSession *audioSession = [AVAudioSession sharedInstance];
+    NSError *sessErr = nil;
+    [audioSession setCategory:AVAudioSessionCategoryPlayAndRecord
+                  withOptions:(AVAudioSessionCategoryOptionDefaultToSpeaker | AVAudioSessionCategoryOptionAllowBluetooth)
+                        error:&sessErr];
+    if (sessErr) {
+        YTVLog(@"AVAudioSession setCategory error: %@", sessErr);
+    }
+    NSError *modeErr = nil;
+    if (![audioSession setMode:AVAudioSessionModeDefault error:&modeErr] && modeErr) {
+        YTVLog(@"AVAudioSession setMode Default error: %@", modeErr);
+    }
+    sessErr = nil;
+    [audioSession setActive:YES error:&sessErr];
+    if (sessErr) {
+        YTVLog(@"AVAudioSession setActive error: %@", sessErr);
+    }
+}
+
+@implementation YTVoiceSession
+
+- (void)dealloc {
+    [self cleanupAudioAndNetwork];
+}
+
+- (void)restorePlaybackAudioSession {
+    AVAudioSession *audioSession = [AVAudioSession sharedInstance];
+    [audioSession setCategory:AVAudioSessionCategoryPlayback error:nil];
+    [audioSession setMode:AVAudioSessionModeDefault error:nil];
+}
+
+- (void)cleanupAudioAndNetwork {
+    if (self.meterTimer) {
+        [self.meterTimer invalidate];
+        self.meterTimer = nil;
+    }
+    if (self.recorder) {
+        if (self.recorder.isRecording) {
+            [self.recorder stop];
+        }
+        self.recorder = nil;
+    }
+    if (self.uploadTask) {
+        [self.uploadTask cancel];
+        self.uploadTask = nil;
+    }
+}
+
+- (NSString *)resolveLanguageFromDelegate:(id)delegate {
+    NSString *cand = nil;
+    if ([delegate respondsToSelector:@selector(locale)]) {
+        cand = [delegate locale];
+    }
+    if (!cand || cand.length == 0) {
+        cand = [[NSLocale preferredLanguages] firstObject];
+    }
+    if (!cand || cand.length == 0) {
+        cand = @"vi-VN";
+    }
+    cand = [cand stringByReplacingOccurrencesOfString:@"_" withString:@"-"];
+    if ([cand.lowercaseString hasPrefix:@"vi"]) {
+        return @"vi-VN";
+    }
+    return cand;
+}
+
+- (void)startCaptureWithClient:(id)client delegate:(id)delegate {
+    dispatch_block_t startBlock = ^{
+        [self cleanupAudioAndNetwork];
+        self.client = client;
+        self.delegate = delegate;
+        self.lastResults = nil;
+        self.canceled = NO;
+        self.elapsed = 0;
+        self.silenceDuration = 0;
+        self.pendingSpeechTime = -1.0;
+        self.firstSpeechTime = -1.0;
+        self.lastSpeechTime = 0.0;
+        self.noiseFloorDb = -46.0f;
+        self.peakSpeechAvgDb = -35.0f;
+        self.floorSamples = 0;
+        self.speechFrames = 0;
+        self.consecutiveVoiced = 0;
+        self.hasHeardSpeech = NO;
+        self.smoothedLevel = 0.05f;
+        self.languageCode = [self resolveLanguageFromDelegate:delegate];
+
+        YTVWarmAudioSessionForRecord();
+
+        NSString *wavPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"yt_voice_capture.wav"];
+        [[NSFileManager defaultManager] removeItemAtPath:wavPath error:nil];
+        self.wavURL = [NSURL fileURLWithPath:wavPath];
+
+        NSDictionary *settings = @{
+            AVFormatIDKey: @(kAudioFormatLinearPCM),
+            AVSampleRateKey: @16000.0,
+            AVNumberOfChannelsKey: @1,
+            AVLinearPCMBitDepthKey: @16,
+            AVLinearPCMIsBigEndianKey: @NO,
+            AVLinearPCMIsFloatKey: @NO,
+            AVEncoderAudioQualityKey: @(AVAudioQualityHigh)
+        };
+
+        NSError *recErr = nil;
+        AVAudioRecorder *rec = [[AVAudioRecorder alloc] initWithURL:self.wavURL settings:settings error:&recErr];
+        if (!rec || recErr) {
+            YTVLog(@"AVAudioRecorder init failed: %@", recErr);
+            [self restorePlaybackAudioSession];
+            self.state = YTVStateIdle;
+            id err = [NSClassFromString(@"GSKSpeechError") speechErrorForRecording];
+            if ([delegate respondsToSelector:@selector(recognitionDidFail:withError:)]) {
+                [delegate recognitionDidFail:client withError:err];
+            }
+            return;
+        }
+
+        rec.meteringEnabled = YES;
+        if (![rec prepareToRecord] || ![rec record]) {
+            YTVLog(@"AVAudioRecorder record failed");
+            [self restorePlaybackAudioSession];
+            self.state = YTVStateIdle;
+            id err = [NSClassFromString(@"GSKSpeechError") speechErrorForRecording];
+            if ([delegate respondsToSelector:@selector(recognitionDidFail:withError:)]) {
+                [delegate recognitionDidFail:client withError:err];
+            }
+            return;
+        }
+
+        self.recorder = rec;
+        self.state = YTVStateCapturing;
+        YTVLog(@"Capture started (lang=%@, mode=Default)", self.languageCode);
+
+        if ([delegate respondsToSelector:@selector(captureDidStart:)]) {
+            [delegate captureDidStart:client];
+        }
+
+        self.meterTimer = [NSTimer scheduledTimerWithTimeInterval:0.04
+                                                           target:self
+                                                         selector:@selector(onMeterTick:)
+                                                         userInfo:nil
+                                                          repeats:YES];
+    };
+    if ([NSThread isMainThread]) {
+        startBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), startBlock);
+    }
+}
+
+- (void)onMeterTick:(NSTimer *)timer {
+    if (self.state != YTVStateCapturing || !self.recorder) {
+        [timer invalidate];
+        self.meterTimer = nil;
+        return;
+    }
+
+    [self.recorder updateMeters];
+    float avgDb = [self.recorder averagePowerForChannel:0];
+    float peakDb = [self.recorder peakPowerForChannel:0];
+    self.elapsed += 0.04;
+
+    // Normalize dB (-52..-10) -> 0.0..1.0 for GIPSpeechWindowController waveform
+    float norm = (avgDb + 52.0f) / 42.0f;
+    if (norm < 0.02f) norm = 0.02f;
+    if (norm > 1.0f) norm = 1.0f;
+    self.smoothedLevel = self.smoothedLevel * 0.40f + norm * 0.60f;
+
+    if (!self.hasHeardSpeech) {
+        // Track quiet room ambient baseline only (never poison noiseFloorDb with opening speech)
+        if (avgDb <= -36.0f) {
+            float clampedFloor = avgDb;
+            if (clampedFloor < -56.0f) clampedFloor = -56.0f;
+            if (self.floorSamples == 0) {
+                self.noiseFloorDb = clampedFloor;
+            } else {
+                self.noiseFloorDb = self.noiseFloorDb * 0.78f + clampedFloor * 0.22f;
+            }
+            self.floorSamples++;
+        }
+
+        // Immediate onset detection from tick 1 so leading words right after mic tap are caught
+        float onsetAvg = fmaxf(-40.0f, self.noiseFloorDb + 4.0f);
+        float onsetPeak = fmaxf(-26.0f, self.noiseFloorDb + 8.5f);
+        BOOL strongOnset = (avgDb > self.noiseFloorDb + 6.5f && avgDb > -37.0f);
+        BOOL instantStart = (self.elapsed <= 0.28 && avgDb > -34.0f);
+        BOOL tickVoiced = (avgDb > onsetAvg) || (peakDb > onsetPeak && avgDb > self.noiseFloorDb + 2.0f) || instantStart;
+        if (tickVoiced) {
+            if (self.consecutiveVoiced == 0) {
+                self.pendingSpeechTime = fmax(0.0, self.elapsed - 0.04);
+            }
+            self.consecutiveVoiced++;
+            if (self.consecutiveVoiced >= 2 || strongOnset || instantStart) {
+                self.hasHeardSpeech = YES;
+                self.firstSpeechTime = (self.pendingSpeechTime <= 0.40) ? 0.0 : (self.pendingSpeechTime - 0.12);
+                self.lastSpeechTime = self.elapsed;
+                self.speechFrames = self.consecutiveVoiced;
+                self.peakSpeechAvgDb = avgDb;
+                self.silenceDuration = 0;
+                YTVLog(@"Speech onset at %.2fs (avg=%.1f peak=%.1f floor=%.1f)", self.elapsed, avgDb, peakDb, self.noiseFloorDb);
+            }
+        } else {
+            self.consecutiveVoiced = 0;
+        }
+    } else {
+        // Patient endpointer (~0.95s..1.15s genuine silence) preserving soft consonants and phrasing pauses
+        float holdGuard = self.noiseFloorDb + 4.5f;
+        float relDrop = fminf(self.peakSpeechAvgDb - 20.0f, -29.0f);
+        float speechHoldThresh = fmaxf(-41.0f, fmaxf(holdGuard, relDrop));
+        float resumeThresh = fmaxf(-39.5f, self.noiseFloorDb + 5.0f);
+
+        if (avgDb > speechHoldThresh) {
+            self.consecutiveVoiced++;
+            self.speechFrames++;
+            self.lastSpeechTime = self.elapsed;
+            if (avgDb > self.peakSpeechAvgDb) {
+                self.peakSpeechAvgDb = avgDb;
+            } else {
+                self.peakSpeechAvgDb = self.peakSpeechAvgDb * 0.99f + avgDb * 0.01f;
+            }
+            // Reset silence on clear resumption or consecutive tail ticks
+            if (avgDb > self.noiseFloorDb + 8.5f || (avgDb > resumeThresh && self.consecutiveVoiced >= 2) || self.silenceDuration < 0.25) {
+                self.silenceDuration = 0;
+            }
+        } else if (peakDb > fmaxf(-25.0f, self.noiseFloorDb + 9.0f) && avgDb > resumeThresh - 3.0f) {
+            // Brief consonant/plosive tail
+            self.lastSpeechTime = self.elapsed;
+            self.silenceDuration = fmax(0.0, self.silenceDuration - 0.02);
+        } else {
+            self.consecutiveVoiced = 0;
+            self.silenceDuration += 0.04;
+        }
+    }
+
+    if (self.hasHeardSpeech && self.speechFrames >= 4 && self.silenceDuration >= 0.95) {
+        YTVLog(@"End-of-speech cutoff at %.2fs (sil=%.2fs frames=%ld floor=%.1f peakAvg=%.1f)", self.elapsed, self.silenceDuration, (long)self.speechFrames, self.noiseFloorDb, self.peakSpeechAvgDb);
+        [self stopCaptureAndRecognize];
+    } else if (self.hasHeardSpeech && self.speechFrames >= 2 && self.silenceDuration >= 1.15) {
+        YTVLog(@"Short-phrase cutoff at %.2fs (sil=%.2fs frames=%ld)", self.elapsed, self.silenceDuration, (long)self.speechFrames);
+        [self stopCaptureAndRecognize];
+    } else if (!self.hasHeardSpeech && self.elapsed >= 5.2) {
+        YTVLog(@"No speech detected timeout at %.2fs", self.elapsed);
+        [self stopCaptureAndRecognize];
+    } else if (self.elapsed >= 11.0) {
+        YTVLog(@"Max capture limit reached at %.2fs", self.elapsed);
+        [self stopCaptureAndRecognize];
+    }
+}
+
+- (void)stopCaptureAndRecognize {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.state != YTVStateCapturing) return;
+
+        if (self.meterTimer) {
+            [self.meterTimer invalidate];
+            self.meterTimer = nil;
+        }
+        if (self.recorder) {
+            if (self.recorder.isRecording) {
+                [self.recorder stop];
+            }
+            self.recorder = nil;
+        }
+        [self restorePlaybackAudioSession];
+
+        self.state = YTVStateRecognizing;
+        self.smoothedLevel = 0.0f;
+
+        id client = self.client;
+        id delegate = self.delegate;
+        if ([delegate respondsToSelector:@selector(captureDidFinish:)]) {
+            [delegate captureDidFinish:client];
+        }
+
+        NSData *wavData = [NSData dataWithContentsOfURL:self.wavURL];
+        NSData *rawPcm = YTVExtractPCMFromWAV(wavData);
+        [[NSFileManager defaultManager] removeItemAtURL:self.wavURL error:nil];
+
+        NSData *pcmData = YTVCleanAndTrimPCM(rawPcm, self.firstSpeechTime, self.lastSpeechTime, self.hasHeardSpeech);
+        YTVLog(@"WAV=%lu rawPCM=%lu cleanPCM=%lu bytes (%.2fs)",
+               (unsigned long)wavData.length,
+               (unsigned long)rawPcm.length,
+               (unsigned long)pcmData.length,
+               (double)pcmData.length / 32000.0);
+
+        if (!pcmData || pcmData.length < 3200) {
+            self.state = YTVStateIdle;
+            id err = [[NSClassFromString(@"GSKSpeechError") alloc] initWithDomain:@"kGSKRecognizerErrorDomain" code:0 userInfo:nil];
+            if ([delegate respondsToSelector:@selector(recognitionDidFail:withError:)]) {
+                [delegate recognitionDidFail:client withError:err];
+            }
+            return;
+        }
+
+        NSString *lang = self.languageCode ?: @"vi-VN";
+        NSString *escapedLang = [lang stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
+        NSString *urlStr = [NSString stringWithFormat:
+            @"https://www.google.com/speech-api/v2/recognize?output=json&lang=%@&client=chromium&pfilter=0&maxresults=5&key=AIzaSyBOti4mM-6x9WDnZIjIeyEU21OpBXqWBgw",
+            escapedLang];
+
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
+        req.HTTPMethod = @"POST";
+        req.timeoutInterval = 10.0;
+        [req setValue:@"audio/l16; rate=16000" forHTTPHeaderField:@"Content-Type"];
+        req.HTTPBody = pcmData;
+
+        __weak YTVoiceSession *weakSelf = self;
+        NSURLSession *session = [NSURLSession sharedSession];
+        self.uploadTask = [session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                YTVoiceSession *strongSelf = weakSelf;
+                if (!strongSelf || strongSelf.canceled) return;
+                strongSelf.uploadTask = nil;
+                strongSelf.state = YTVStateIdle;
+
+                id cli = strongSelf.client;
+                id del = strongSelf.delegate;
+                NSInteger statusCode = [(NSHTTPURLResponse *)response statusCode];
+
+                if (error || statusCode != 200 || !data) {
+                    YTVLog(@"STT HTTP error: status=%ld err=%@", (long)statusCode, error);
+                    id gskErr = [NSClassFromString(@"GSKSpeechError") speechErrorForNetworkTimeout];
+                    if ([del respondsToSelector:@selector(recognitionDidFail:withError:)]) {
+                        [del recognitionDidFail:cli withError:gskErr];
+                    }
+                    return;
+                }
+
+                NSString *body = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                YTVLog(@"STT raw response: %@", body);
+
+                NSArray *bestAlts = nil;
+                BOOL sawFinal = NO;
+                for (NSString *line in [body componentsSeparatedByString:@"\n"]) {
+                    NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if (trimmed.length == 0) continue;
+                    NSData *lineData = [trimmed dataUsingEncoding:NSUTF8StringEncoding];
+                    NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:lineData options:0 error:nil];
+                    if (![obj isKindOfClass:[NSDictionary class]]) continue;
+                    NSArray *results = obj[@"result"];
+                    if (![results isKindOfClass:[NSArray class]] || results.count == 0) continue;
+                    NSDictionary *firstRes = results[0];
+                    if (![firstRes isKindOfClass:[NSDictionary class]]) continue;
+                    NSArray *alts = firstRes[@"alternative"];
+                    if (![alts isKindOfClass:[NSArray class]] || alts.count == 0) continue;
+                    BOOL isFinal = [firstRes[@"final"] boolValue];
+                    if (isFinal || !sawFinal) {
+                        bestAlts = alts;
+                        if (isFinal) sawFinal = YES;
+                    }
+                }
+
+                NSMutableArray *resultObjs = [NSMutableArray array];
+                NSString *topTranscript = nil;
+                double topConfidence = 0.9;
+                for (NSDictionary *alt in bestAlts) {
+                    if (![alt isKindOfClass:[NSDictionary class]]) continue;
+                    NSString *t = alt[@"transcript"];
+                    if (![t isKindOfClass:[NSString class]] || t.length == 0) continue;
+                    double conf = [alt[@"confidence"] isKindOfClass:[NSNumber class]] ? [alt[@"confidence"] doubleValue] : 0.85;
+                    if (!topTranscript) {
+                        topTranscript = t;
+                        topConfidence = conf;
+                    }
+                    GSKVoiceSearchResult *resObj = [(GSKVoiceSearchResult *)[NSClassFromString(@"GSKVoiceSearchResult") alloc] initWithRecognitionResult:t confidence:conf];
+                    if (resObj) {
+                        [resultObjs addObject:resObj];
+                    }
+                }
+
+                if (resultObjs.count > 0 && topTranscript.length > 0) {
+                    YTVLog(@"STT recognized: '%@' (%.2f, %lu alts)", topTranscript, topConfidence, (unsigned long)resultObjs.count);
+                    strongSelf.lastResults = resultObjs;
+                    if ([cli respondsToSelector:@selector(setResults:)]) {
+                        [cli setResults:resultObjs];
+                    }
+                    if ([del respondsToSelector:@selector(recognitionDidComplete:)]) {
+                        [del recognitionDidComplete:cli];
+                    }
+                } else {
+                    YTVLog(@"STT returned empty transcript");
+                    id gskErr = [[NSClassFromString(@"GSKSpeechError") alloc] initWithDomain:@"kGSKRecognizerErrorDomain" code:0 userInfo:nil];
+                    if ([del respondsToSelector:@selector(recognitionDidFail:withError:)]) {
+                        [del recognitionDidFail:cli withError:gskErr];
+                    }
+                }
+            });
+        }];
+        [self.uploadTask resume];
+    });
+}
+
+- (void)cancelAll {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.canceled = YES;
+        [self cleanupAudioAndNetwork];
+        [self restorePlaybackAudioSession];
+        [[NSFileManager defaultManager] removeItemAtURL:self.wavURL error:nil];
+        YTVState prev = self.state;
+        self.state = YTVStateIdle;
+        self.smoothedLevel = 0.0f;
+        YTVLog(@"Canceled (prevState=%ld)", (long)prev);
+        id del = self.delegate;
+        id cli = self.client;
+        if (prev != YTVStateIdle && [del respondsToSelector:@selector(recognitionWasCanceled:)]) {
+            [del recognitionWasCanceled:cli];
+        }
+    });
+}
+
+@end
+
+static const void *kYTVSessionKey = &kYTVSessionKey;
+
+static YTVoiceSession *YTVGetSession(id client) {
+    if (!client) return nil;
+    YTVoiceSession *s = objc_getAssociatedObject(client, kYTVSessionKey);
+    if (!s) {
+        s = [[YTVoiceSession alloc] init];
+        objc_setAssociatedObject(client, kYTVSessionKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return s;
+}
+
+// Hooks for GSKSpeechRecognizerClient
+static id (*orig_initWithSessionConfig)(id, SEL, id) = NULL;
+static id hook_initWithSessionConfig(id self, SEL _cmd, id config) {
+    if (orig_initWithSessionConfig) {
+        self = orig_initWithSessionConfig(self, _cmd, config);
+    }
+    if (self) {
+        YTVGetSession(self);
+    }
+    return self;
+}
+
+static void hook_initializeRecognizerWithConfig(id self, SEL _cmd, id config) {
+    YTVGetSession(self);
+}
+
+static void hook_resetSessionWithConfig(id self, SEL _cmd, id config) {
+    YTVoiceSession *s = YTVGetSession(self);
+    [s cleanupAudioAndNetwork];
+    s.state = YTVStateIdle;
+}
+
+static void hook_closeRecognizer(id self, SEL _cmd) {
+    YTVoiceSession *s = objc_getAssociatedObject(self, kYTVSessionKey);
+    [s cleanupAudioAndNetwork];
+    s.state = YTVStateIdle;
+}
+
+static void hook_recognizeWithConfigDelegate(id self, SEL _cmd, id config, id delegate) {
+    YTVLog(@"recognizeWithConfig called, delegate=%@", delegate);
+    YTVoiceSession *s = YTVGetSession(self);
+    [s startCaptureWithClient:self delegate:delegate];
+}
+
+static void hook_stopRecognitionWithButtonPress(id self, SEL _cmd, BOOL pressed) {
+    YTVLog(@"stopRecognitionWithButtonPress:%d", pressed);
+    YTVoiceSession *s = YTVGetSession(self);
+    [s stopCaptureAndRecognize];
+}
+
+static void hook_cancelRecognition(id self, SEL _cmd) {
+    YTVoiceSession *s = YTVGetSession(self);
+    [s cancelAll];
+}
+
+static NSArray * (*orig_recognitionResults)(id, SEL) = NULL;
+static NSArray * hook_recognitionResults(id self, SEL _cmd) {
+    YTVoiceSession *s = objc_getAssociatedObject(self, kYTVSessionKey);
+    if (s && s.lastResults) {
+        return s.lastResults;
+    }
+    return orig_recognitionResults ? orig_recognitionResults(self, _cmd) : @[];
+}
+
+static BOOL hook_isIdle(id self, SEL _cmd) {
+    YTVoiceSession *s = YTVGetSession(self);
+    return s.state == YTVStateIdle;
+}
+
+static BOOL hook_isCapturing(id self, SEL _cmd) {
+    YTVoiceSession *s = YTVGetSession(self);
+    return s.state == YTVStateCapturing;
+}
+
+static BOOL hook_isRecognizing(id self, SEL _cmd) {
+    YTVoiceSession *s = YTVGetSession(self);
+    return s.state == YTVStateRecognizing;
+}
+
+static BOOL hook_isSuspended(id self, SEL _cmd) {
+    return NO;
+}
+
+static void hook_suspend(id self, SEL _cmd) {}
+static void hook_resume(id self, SEL _cmd, BOOL arg) {}
+
+static float hook_audioInputLevel(id self, SEL _cmd) {
+    YTVoiceSession *s = objc_getAssociatedObject(self, kYTVSessionKey);
+    return s ? s.smoothedLevel : 0.0f;
+}
+
+// Ensure GIPAudioController never falsely reports missing microphone
+static BOOL (*orig_audioInit)(id, SEL) = NULL;
+static BOOL hook_audioInit(id self, SEL _cmd) {
+    BOOL ok = orig_audioInit ? orig_audioInit(self, _cmd) : YES;
+    YTVLog(@"GIPAudioController audioInit -> %d", ok);
+    return YES;
+}
+
+static BOOL (*orig_audioInputAvailable)(id, SEL) = NULL;
+static BOOL hook_audioInputAvailable(id self, SEL _cmd) {
+    BOOL ok = orig_audioInputAvailable ? orig_audioInputAvailable(self, _cmd) : YES;
+    YTVLog(@"GIPAudioController audioInputAvailable -> %d", ok);
+    return YES;
+}
+
+// Force YouTube mic button visible even if audio route wasn't initialized yet
+static BOOL hook_fastEnoughForWaveform(id self, SEL _cmd) {
+    return YES;
+}
+
+static void (*orig_gip_start)(id, SEL) = NULL;
+static void hook_gip_start(id self, SEL _cmd) {
+    YTVWarmAudioSessionForRecord();
+    YTVLog(@"GIPSpeechController start (prewarmed audio session)");
+    if (orig_gip_start) orig_gip_start(self, _cmd);
+}
+
+static void (*orig_gip_beginRecognition)(id, SEL, id) = NULL;
+static void hook_gip_beginRecognition(id self, SEL _cmd, id req) {
+    YTVWarmAudioSessionForRecord();
+    YTVLog(@"GIPSpeechController beginRecognition:%@", req);
+    if (orig_gip_beginRecognition) orig_gip_beginRecognition(self, _cmd, req);
+}
+
+static void (*orig_gip_reallyBeginRecognition)(id, SEL, unsigned long long) = NULL;
+static void hook_gip_reallyBeginRecognition(id self, SEL _cmd, unsigned long long ts) {
+    id sr = [self respondsToSelector:@selector(speechRecognizer)] ? [self performSelector:@selector(speechRecognizer)] : nil;
+    if (sr && [sr respondsToSelector:@selector(isIdle)] && !((BOOL (*)(id, SEL))objc_msgSend)(sr, @selector(isIdle))) {
+        YTVLog(@"GIPSpeechController reallyBeginRecognition:%llu skipped (already active)", ts);
+        return;
+    }
+    YTVLog(@"GIPSpeechController reallyBeginRecognition:%llu", ts);
+    if (orig_gip_reallyBeginRecognition) orig_gip_reallyBeginRecognition(self, _cmd, ts);
+}
+
+static void (*orig_gip_playSound)(id, SEL, NSString *) = NULL;
+static void hook_gip_playSound(id self, SEL _cmd, NSString *soundName) {
+    YTVLog(@"GIPSpeechController playSound:%@", soundName);
+    if ([soundName isEqualToString:@"speak_now"]) {
+        // Skip blocking speaker chime and start capture immediately on next runloop tick
+        __weak id weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            id strongSelf = weakSelf;
+            if (!strongSelf) return;
+            id sr = [strongSelf performSelector:@selector(speechRecognizer)];
+            id req = [strongSelf performSelector:@selector(currentRequest)];
+            BOOL idle = sr ? ((BOOL (*)(id, SEL))objc_msgSend)(sr, @selector(isIdle)) : NO;
+            if (sr && idle && req) {
+                YTVLog(@"Instant capture trigger for speak_now");
+                ((void (*)(id, SEL, unsigned long long))objc_msgSend)(strongSelf, @selector(reallyBeginRecognition:), 0ULL);
+            }
+        });
+        return;
+    }
+    if (orig_gip_playSound) orig_gip_playSound(self, _cmd, soundName);
+}
+
+static void (*orig_gip_showError)(id, SEL, id) = NULL;
+static void hook_gip_showError(id self, SEL _cmd, id err) {
+    YTVLog(@"GIPSpeechController showError:%@", err);
+    if (orig_gip_showError) orig_gip_showError(self, _cmd, err);
+}
+
+__attribute__((constructor))
+static void YTVoiceFixInit(void) {
+    @autoreleasepool {
+        YTVLog(@"Initializing YTVoiceFix...");
+        Class gsk = objc_getClass("GSKSpeechRecognizerClient");
+        if (gsk) {
+            MSHookMessageEx(gsk, @selector(initWithSessionConfig:), (IMP)hook_initWithSessionConfig, (IMP *)&orig_initWithSessionConfig);
+            MSHookMessageEx(gsk, @selector(initializeRecognizerWithConfig:), (IMP)hook_initializeRecognizerWithConfig, NULL);
+            MSHookMessageEx(gsk, @selector(resetSessionWithConfig:), (IMP)hook_resetSessionWithConfig, NULL);
+            MSHookMessageEx(gsk, @selector(closeRecognizer), (IMP)hook_closeRecognizer, NULL);
+            MSHookMessageEx(gsk, @selector(recognizeWithConfig:delegate:), (IMP)hook_recognizeWithConfigDelegate, NULL);
+            MSHookMessageEx(gsk, @selector(stopRecognitionWithButtonPress:), (IMP)hook_stopRecognitionWithButtonPress, NULL);
+            MSHookMessageEx(gsk, @selector(cancelRecognition), (IMP)hook_cancelRecognition, NULL);
+            MSHookMessageEx(gsk, @selector(recognitionResults), (IMP)hook_recognitionResults, (IMP *)&orig_recognitionResults);
+            MSHookMessageEx(gsk, @selector(isIdle), (IMP)hook_isIdle, NULL);
+            MSHookMessageEx(gsk, @selector(isCapturing), (IMP)hook_isCapturing, NULL);
+            MSHookMessageEx(gsk, @selector(isRecognizing), (IMP)hook_isRecognizing, NULL);
+            MSHookMessageEx(gsk, @selector(isSuspended), (IMP)hook_isSuspended, NULL);
+            MSHookMessageEx(gsk, @selector(suspend), (IMP)hook_suspend, NULL);
+            MSHookMessageEx(gsk, @selector(resume:), (IMP)hook_resume, NULL);
+            MSHookMessageEx(gsk, @selector(audioInputLevel), (IMP)hook_audioInputLevel, NULL);
+            YTVLog(@"Hooked GSKSpeechRecognizerClient successfully");
+        } else {
+            YTVLog(@"ERROR: GSKSpeechRecognizerClient class not found!");
+        }
+
+        Class gipAudio = objc_getClass("GIPAudioController");
+        if (gipAudio) {
+            MSHookMessageEx(gipAudio, @selector(audioInit), (IMP)hook_audioInit, (IMP *)&orig_audioInit);
+            MSHookMessageEx(gipAudio, @selector(audioInputAvailable), (IMP)hook_audioInputAvailable, (IMP *)&orig_audioInputAvailable);
+        }
+
+        Class gipSpeech = objc_getClass("GIPSpeechController");
+        if (gipSpeech) {
+            MSHookMessageEx(gipSpeech, @selector(start), (IMP)hook_gip_start, (IMP *)&orig_gip_start);
+            MSHookMessageEx(gipSpeech, @selector(fastEnoughForWaveform), (IMP)hook_fastEnoughForWaveform, NULL);
+            MSHookMessageEx(gipSpeech, @selector(beginRecognition:), (IMP)hook_gip_beginRecognition, (IMP *)&orig_gip_beginRecognition);
+            MSHookMessageEx(gipSpeech, @selector(reallyBeginRecognition:), (IMP)hook_gip_reallyBeginRecognition, (IMP *)&orig_gip_reallyBeginRecognition);
+            MSHookMessageEx(gipSpeech, @selector(playSound:), (IMP)hook_gip_playSound, (IMP *)&orig_gip_playSound);
+            MSHookMessageEx(gipSpeech, @selector(showError:), (IMP)hook_gip_showError, (IMP *)&orig_gip_showError);
+        }
+    }
+}
+
+
+// --- Playlist Sanitizer, Pagination & Multi-Singer Spread ---
+
+@interface NSObject (YTVFeedCompat)
+- (NSString *)title;
+@end
+
+static NSString *YTVExtractContinuationToken(NSDictionary *item) {
+    if (![item isKindOfClass:[NSDictionary class]]) return nil;
+    NSDictionary *cir = item[@"continuationItemRenderer"];
+    if ([cir isKindOfClass:[NSDictionary class]]) {
+        id tok = cir[@"continuationEndpoint"][@"continuationCommand"][@"token"];
+        if ([tok isKindOfClass:[NSString class]] && [tok length] > 0) return tok;
+    }
+    NSDictionary *civm = item[@"continuationItemViewModel"];
+    if ([civm isKindOfClass:[NSDictionary class]]) {
+        id cmd = civm[@"continuationCommand"];
+        if ([cmd isKindOfClass:[NSDictionary class]]) {
+            id inner = cmd[@"innertubeCommand"];
+            if ([inner isKindOfClass:[NSDictionary class]]) {
+                id cc = inner[@"continuationCommand"];
+                if ([cc isKindOfClass:[NSDictionary class]]) {
+                    id tok = cc[@"token"];
+                    if ([tok isKindOfClass:[NSString class]] && [tok length] > 0) return tok;
+                }
+            }
+        }
+        id ep = civm[@"continuationEndpoint"];
+        if ([ep isKindOfClass:[NSDictionary class]]) {
+            id cc = ep[@"continuationCommand"];
+            if ([cc isKindOfClass:[NSDictionary class]]) {
+                id tok = cc[@"token"];
+                if ([tok isKindOfClass:[NSString class]] && [tok length] > 0) return tok;
+            }
+        }
+    }
+    return nil;
+}
+
+static NSDictionary *YTVLockupFromItem(id obj) {
+    if (![obj isKindOfClass:[NSDictionary class]]) return nil;
+    NSDictionary *dict = (NSDictionary *)obj;
+    id lv = dict[@"lockupViewModel"];
+    if ([lv isKindOfClass:[NSDictionary class]]) return lv;
+    id rich = dict[@"richItemRenderer"];
+    if ([rich isKindOfClass:[NSDictionary class]]) {
+        id content = rich[@"content"];
+        if ([content isKindOfClass:[NSDictionary class]]) {
+            id rlv = content[@"lockupViewModel"];
+            if ([rlv isKindOfClass:[NSDictionary class]]) return rlv;
+        }
+    }
+    return nil;
+}
+
+static NSString *YTVLockupTitle(NSDictionary *lv) {
+    if (![lv isKindOfClass:[NSDictionary class]]) return nil;
+    id meta = lv[@"metadata"];
+    if (![meta isKindOfClass:[NSDictionary class]]) return nil;
+    id lmvm = meta[@"lockupMetadataViewModel"];
+    if (![lmvm isKindOfClass:[NSDictionary class]]) return nil;
+    id titleDict = lmvm[@"title"];
+    if (![titleDict isKindOfClass:[NSDictionary class]]) return nil;
+    id content = titleDict[@"content"];
+    return [content isKindOfClass:[NSString class]] ? (NSString *)content : nil;
+}
+
+static NSString *YTVLockupChannel(NSDictionary *lv) {
+    if (![lv isKindOfClass:[NSDictionary class]]) return @"";
+    id rows = lv[@"metadata"][@"lockupMetadataViewModel"][@"metadata"][@"contentMetadataViewModel"][@"metadataRows"];
+    if (![rows isKindOfClass:[NSArray class]] || [rows count] == 0) return @"";
+    id firstRow = [rows objectAtIndex:0];
+    if (![firstRow isKindOfClass:[NSDictionary class]]) return @"";
+    id parts = firstRow[@"metadataParts"];
+    if (![parts isKindOfClass:[NSArray class]] || [parts count] == 0) return @"";
+    id part0 = [parts objectAtIndex:0];
+    if (![part0 isKindOfClass:[NSDictionary class]]) return @"";
+    id textDict = part0[@"text"];
+    if (![textDict isKindOfClass:[NSDictionary class]]) return @"";
+    id ch = textDict[@"content"];
+    return [ch isKindOfClass:[NSString class]] ? (NSString *)ch : @"";
+}
+
+static BOOL YTVIsUnavailableLockup(NSDictionary *lv) {
+    NSString *title = YTVLockupTitle(lv);
+    if (!title || [title length] == 0) return YES;
+    if ([title isEqualToString:@"[Deleted video]"] ||
+        [title isEqualToString:@"[Private video]"] ||
+        [title isEqualToString:@"[Video đã bị xóa]"] ||
+        [title isEqualToString:@"[Video riêng tư]"]) {
+        return YES;
+    }
+    return NO;
+}
+
+static id (*orig_translateFeedItem)(id, SEL, id, id, NSError * __autoreleasing *) = NULL;
+static id hook_translateFeedItem(id self, SEL _cmd, id item, id context, NSError * __autoreleasing *error) {
+    NSDictionary *lv = YTVLockupFromItem(item);
+    if (lv && YTVIsUnavailableLockup(lv)) {
+        return nil;
+    }
+    id res = orig_translateFeedItem ? orig_translateFeedItem(self, _cmd, item, context, error) : nil;
+    if (res && [res respondsToSelector:@selector(title)]) {
+        NSString *t = [res title];
+        if (![t isKindOfClass:[NSString class]] || [t length] == 0) {
+            return nil;
+        }
+    }
+    return res;
+}
+
+static NSArray *(*orig_extractItemsFromFeed)(id, SEL, id) = NULL;
+static NSArray *hook_extractItemsFromFeed(id self, SEL _cmd, id json) {
+    NSArray *raw = orig_extractItemsFromFeed ? orig_extractItemsFromFeed(self, _cmd, json) : nil;
+    if (![raw isKindOfClass:[NSArray class]] || [raw count] == 0) return raw;
+
+    NSMutableArray *clean = [NSMutableArray arrayWithCapacity:[raw count]];
+    NSMutableArray *conts = [NSMutableArray array];
+    NSUInteger lockupCount = 0;
+
+    for (id obj in raw) {
+        if (![obj isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *dict = (NSDictionary *)obj;
+
+        if (dict[@"continuationItemRenderer"]) {
+            [conts addObject:dict];
+            continue;
+        }
+        NSString *contTok = YTVExtractContinuationToken(dict);
+        if (contTok) {
+            [conts addObject:@{
+                @"continuationItemRenderer": @{
+                    @"continuationEndpoint": @{
+                        @"continuationCommand": @{ @"token": contTok }
+                    }
+                }
+            }];
+            continue;
+        }
+
+        NSDictionary *lv = YTVLockupFromItem(dict);
+        if (lv) {
+            if (YTVIsUnavailableLockup(lv)) {
+                continue;
+            }
+            lockupCount++;
+        }
+        [clean addObject:dict];
+    }
+
+    // Spread multi-channel playlist items round-robin by channel so different singers/channels alternate
+    if ([clean count] >= 4 && lockupCount == [clean count]) {
+        NSMutableArray *channelOrder = [NSMutableArray array];
+        NSMutableDictionary *buckets = [NSMutableDictionary dictionary];
+        for (NSDictionary *dict in clean) {
+            NSDictionary *lv = YTVLockupFromItem(dict);
+            NSString *ch = YTVLockupChannel(lv);
+            if ([ch length] == 0) ch = @"__other__";
+            NSMutableArray *b = buckets[ch];
+            if (!b) {
+                b = [NSMutableArray array];
+                buckets[ch] = b;
+                [channelOrder addObject:ch];
+            }
+            [b addObject:dict];
+        }
+        if ([channelOrder count] >= 3) {
+            NSMutableArray *spread = [NSMutableArray arrayWithCapacity:[clean count]];
+            NSMutableDictionary *cursors = [NSMutableDictionary dictionaryWithCapacity:[channelOrder count]];
+            BOOL added = YES;
+            while (added) {
+                added = NO;
+                for (NSString *ch in channelOrder) {
+                    NSUInteger idx = [cursors[ch] unsignedIntegerValue];
+                    NSArray *b = buckets[ch];
+                    if (idx < [b count]) {
+                        [spread addObject:b[idx]];
+                        cursors[ch] = @(idx + 1);
+                        added = YES;
+                    }
+                }
+            }
+            clean = spread;
+        }
+    }
+
+    NSMutableArray *top4 = [NSMutableArray array];
+    for (NSUInteger i = 0; i < [clean count] && i < 4; i++) {
+        NSDictionary *tlv = YTVLockupFromItem(clean[i]);
+        if (tlv) {
+            [top4 addObject:[NSString stringWithFormat:@"%@ [%@]", YTVLockupTitle(tlv) ?: @"", YTVLockupChannel(tlv) ?: @""]];
+        }
+    }
+    YTVLog(@"Feed parsed: raw=%lu clean=%lu cont=%lu lockups=%lu top4=%@",
+           (unsigned long)[raw count],
+           (unsigned long)[clean count],
+           (unsigned long)[conts count],
+           (unsigned long)lockupCount,
+           [top4 componentsJoinedByString:@" || "]);
+
+    if ([conts count] > 0) {
+        [clean addObjectsFromArray:conts];
+    }
+    return clean;
+}
+
+// --- Player Stream Rescue (Fixes false "Video da bi xoa" when formats[] is omitted) ---
+
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <math.h>
+
+@interface NSObject (YTVPlayerCompat)
+- (NSArray *)streams;
++ (id)streamWithURL:(NSURL *)url MIMEType:(NSString *)mime format:(NSInteger)fmt;
++ (id)streamWithURL:(NSURL *)url format:(NSInteger)fmt encrypted:(BOOL)enc precached:(BOOL)pre;
+@end
+
+static NSString *gYTVLastPlayerVideoId = nil;
+static NSObject *gYTVPlayerLock = nil;
+
+static void YTVEnsurePlayerLock(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        gYTVPlayerLock = [[NSObject alloc] init];
+    });
+}
+
+static NSString *YTVGetLastPlayerVideoId(void) {
+    YTVEnsurePlayerLock();
+    @synchronized (gYTVPlayerLock) {
+        return gYTVLastPlayerVideoId;
+    }
+}
+
+static id (*orig_playerBody)(id, SEL, id, id, id, id) = NULL;
+static id hook_playerBody(id self, SEL _cmd, id videoId, id poToken, id signatureTimestamp, id client) {
+    if ([videoId isKindOfClass:[NSString class]] && [videoId length] > 0) {
+        YTVEnsurePlayerLock();
+        @synchronized (gYTVPlayerLock) {
+            gYTVLastPlayerVideoId = [videoId copy];
+        }
+    }
+    return orig_playerBody ? orig_playerBody(self, _cmd, videoId, poToken, signatureTimestamp, client) : nil;
+}
+
+static NSDictionary *YTVFetchPlayerJSON(NSString *videoId, NSDictionary *clientInfo, NSString *userAgent) {
+    if (!videoId || [videoId length] == 0 || !clientInfo) return nil;
+    NSURL *url = [NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/player?prettyPrint=false"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 5.0;
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    if (userAgent) [req setValue:userAgent forHTTPHeaderField:@"User-Agent"];
+    NSDictionary *body = @{
+        @"context": @{ @"client": clientInfo },
+        @"videoId": videoId,
+        @"racyCheckOk": @YES,
+        @"contentCheckOk": @YES,
+    };
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    if (!req.HTTPBody) return nil;
+
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.timeoutIntervalForRequest = 5.0;
+    cfg.timeoutIntervalForResource = 7.0;
+    NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSDictionary *parsed = nil;
+    [[sess dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if (data && [data length] > 0) {
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([obj isKindOfClass:[NSDictionary class]]) {
+                parsed = (NSDictionary *)obj;
+            }
+        }
+        dispatch_semaphore_signal(sem);
+    }] resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7.0 * NSEC_PER_SEC)));
+    [sess finishTasksAndInvalidate];
+    return parsed;
+}
+
+static inline uint32_t YTVReadBE32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+static inline uint64_t YTVReadBE64(const uint8_t *p) {
+    return ((uint64_t)YTVReadBE32(p) << 32) | (uint64_t)YTVReadBE32(p + 4);
+}
+
+static NSString *YTVExtractCodecString(NSString *mime) {
+    if (![mime isKindOfClass:[NSString class]]) return @"";
+    NSRange r = [mime rangeOfString:@"codecs=\""];
+    if (r.location == NSNotFound) return @"";
+    NSString *tail = [mime substringFromIndex:NSMaxRange(r)];
+    NSRange q = [tail rangeOfString:@"\""];
+    return (q.location == NSNotFound) ? tail : [tail substringToIndex:q.location];
+}
+
+static BOOL YTVFormatHasUsableAdaptiveFields(NSDictionary *fmt) {
+    if (![fmt isKindOfClass:[NSDictionary class]]) return NO;
+    id u = fmt[@"url"];
+    id ir = fmt[@"initRange"];
+    id xr = fmt[@"indexRange"];
+    return ([u isKindOfClass:[NSString class]] && [u length] > 0 &&
+            [ir isKindOfClass:[NSDictionary class]] &&
+            [xr isKindOfClass:[NSDictionary class]]);
+}
+
+static BOOL YTVPickAdaptiveVideoAndAudio(NSDictionary *json, NSDictionary **outV, NSDictionary **outA) {
+    NSArray *af = json[@"streamingData"][@"adaptiveFormats"];
+    if (![af isKindOfClass:[NSArray class]]) return NO;
+    // Prefer 480p (135) or 360p (134) -> 720p (136) -> 240p (133) -> 144p (160) -> any avc1
+    int vPref[] = {135, 134, 136, 133, 160};
+    NSDictionary *vBest = nil;
+    int vScore = 999;
+    NSDictionary *aBest = nil;
+    int aScore = 999;
+
+    for (id item in af) {
+        if (!YTVFormatHasUsableAdaptiveFields(item)) continue;
+        NSDictionary *f = (NSDictionary *)item;
+        NSString *mime = f[@"mimeType"] ?: @"";
+        int itag = [f[@"itag"] intValue];
+        if ([mime rangeOfString:@"avc1"].location != NSNotFound) {
+            int score = 100;
+            for (int k = 0; k < 5; k++) {
+                if (itag == vPref[k]) { score = k; break; }
+            }
+            if (score < vScore) { vScore = score; vBest = f; }
+        } else if ([mime rangeOfString:@"mp4a"].location != NSNotFound) {
+            int score = (itag == 140) ? 0 : ((itag == 139) ? 1 : 10);
+            if (score < aScore) { aScore = score; aBest = f; }
+        }
+    }
+    if (vBest && aBest) {
+        if (outV) *outV = vBest;
+        if (outA) *outA = aBest;
+        return YES;
+    }
+    return NO;
+}
+
+static NSString *YTVBuildAdaptiveMediaM3U8(NSDictionary *fmt, NSString *ua, NSString *segUri) {
+    NSString *urlStr = fmt[@"url"];
+    NSDictionary *initR = fmt[@"initRange"];
+    NSDictionary *idxR = fmt[@"indexRange"];
+    long long initStart = [initR[@"start"] longLongValue];
+    long long initEnd = [initR[@"end"] longLongValue];
+    long long idxStart = [idxR[@"start"] longLongValue];
+    long long idxEnd = [idxR[@"end"] longLongValue];
+    if (initEnd < initStart || idxEnd <= idxStart || idxEnd > 262144) return nil;
+    long long initLen = initEnd - initStart + 1;
+
+    NSString *rangeUrl = [NSString stringWithFormat:@"%@&range=0-%lld", urlStr, idxEnd];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:rangeUrl]];
+    req.timeoutInterval = 5.0;
+    if (ua) [req setValue:ua forHTTPHeaderField:@"User-Agent"];
+
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.timeoutIntervalForRequest = 5.0;
+    cfg.timeoutIntervalForResource = 7.0;
+    NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSData *hdrData = nil;
+    [[sess dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        hdrData = d;
+        dispatch_semaphore_signal(sem);
+    }] resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7.0 * NSEC_PER_SEC)));
+    [sess finishTasksAndInvalidate];
+
+    if (!hdrData || (long long)[hdrData length] < idxEnd + 1) return nil;
+    const uint8_t *b = (const uint8_t *)[hdrData bytes] + idxStart;
+    size_t slen = (size_t)(idxEnd - idxStart + 1);
+    if (slen < 32 || memcmp(b + 4, "sidx", 4) != 0) return nil;
+
+    uint8_t ver = b[8];
+    uint32_t timescale = YTVReadBE32(b + 16);
+    if (timescale == 0) return nil;
+    size_t pos = 20;
+    uint64_t firstOff = 0;
+    if (ver == 0) {
+        if (pos + 8 > slen) return nil;
+        firstOff = YTVReadBE32(b + pos + 4);
+        pos += 8;
+    } else {
+        if (pos + 16 > slen) return nil;
+        firstOff = YTVReadBE64(b + pos + 8);
+        pos += 16;
+    }
+    if (pos + 4 > slen) return nil;
+    uint16_t refCount = ((uint16_t)b[pos + 2] << 8) | (uint16_t)b[pos + 3];
+    pos += 4;
+    if (pos + (size_t)refCount * 12 > slen || refCount == 0) return nil;
+
+    uint64_t curOff = (uint64_t)(idxEnd + 1) + firstOff;
+    double maxDur = 1.0;
+    NSMutableString *segLines = [NSMutableString stringWithCapacity:(size_t)refCount * 64];
+    for (uint16_t i = 0; i < refCount; i++) {
+        uint32_t w0 = YTVReadBE32(b + pos + i * 12);
+        uint32_t w1 = YTVReadBE32(b + pos + i * 12 + 4);
+        uint32_t sz = w0 & 0x7fffffffU;
+        double dur = (double)w1 / (double)timescale;
+        if (dur > maxDur) maxDur = dur;
+        [segLines appendFormat:@"#EXTINF:%.6f,\n#EXT-X-BYTERANGE:%u@%llu\n%@\n",
+            dur, (unsigned)sz, (unsigned long long)curOff, segUri];
+        curOff += sz;
+    }
+    NSMutableString *m3u = [NSMutableString string];
+    [m3u appendString:@"#EXTM3U\n#EXT-X-VERSION:7\n"];
+    [m3u appendFormat:@"#EXT-X-TARGETDURATION:%d\n", (int)ceil(maxDur)];
+    [m3u appendString:@"#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"];
+    [m3u appendFormat:@"#EXT-X-MAP:URI=\"%@\",BYTERANGE=\"%lld@%lld\"\n", segUri, initLen, initStart];
+    [m3u appendString:segLines];
+    [m3u appendString:@"#EXT-X-ENDLIST\n"];
+    return m3u;
+}
+
+static int gYTVHLSSrvSock = -1;
+static uint16_t gYTVHLSPort = 0;
+static NSMutableDictionary *gYTVHLSStore = nil;
+static NSMutableArray *gYTVHLSKeys = nil;
+static NSURLSession *gYTVProxySession = nil;
+
+static void YTVSendAll(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, p + sent, len - sent, 0);
+        if (n <= 0) break;
+        sent += (size_t)n;
+    }
+}
+
+static void YTVHandleHLSClient(int cli) {
+    int nosig = 1;
+    setsockopt(cli, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+
+    NSMutableData *reqBuf = [NSMutableData dataWithCapacity:1024];
+    char tmp[1024];
+    while ([reqBuf length] < 8192) {
+        ssize_t n = recv(cli, tmp, sizeof(tmp), 0);
+        if (n <= 0) break;
+        [reqBuf appendBytes:tmp length:(NSUInteger)n];
+        const void *hdrEnd = memmem([reqBuf bytes], [reqBuf length], "\r\n\r\n", 4);
+        if (hdrEnd) break;
+    }
+    if ([reqBuf length] == 0) {
+        close(cli);
+        return;
+    }
+
+    NSString *raw = [[NSString alloc] initWithData:reqBuf encoding:NSUTF8StringEncoding];
+    NSArray *lines = [raw componentsSeparatedByString:@"\r\n"];
+    NSString *first = lines.firstObject ?: @"";
+    NSArray *parts = [first componentsSeparatedByString:@" "];
+    NSString *path = ([parts count] >= 2) ? parts[1] : @"";
+    NSString *rangeHdr = nil;
+    for (NSString *ln in lines) {
+        if ([[ln lowercaseString] hasPrefix:@"range:"]) {
+            rangeHdr = [[ln substringFromIndex:6] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            break;
+        }
+    }
+
+    // Path shape: /hls/<key>/<file>
+    NSArray *comps = [path componentsSeparatedByString:@"/"];
+    NSDictionary *entry = nil;
+    NSString *filePart = nil;
+    if ([comps count] >= 4 && [comps[1] isEqualToString:@"hls"]) {
+        NSString *key = comps[2];
+        filePart = comps[3];
+        if ([comps count] >= 5 && [comps[3] isEqualToString:@"seg"]) {
+            filePart = [NSString stringWithFormat:@"seg/%@", comps[4]];
+        }
+        YTVEnsurePlayerLock();
+        @synchronized (gYTVPlayerLock) {
+            entry = gYTVHLSStore[key];
+        }
+    }
+
+    if (!entry) {
+        const char *r404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        YTVSendAll(cli, r404, strlen(r404));
+        close(cli);
+        return;
+    }
+
+    if ([filePart isEqualToString:@"master.m3u8"] ||
+        [filePart isEqualToString:@"video.m3u8"] ||
+        [filePart isEqualToString:@"audio.m3u8"]) {
+        NSString *bodyStr = [filePart isEqualToString:@"master.m3u8"]
+            ? entry[@"master"]
+            : ([filePart isEqualToString:@"video.m3u8"] ? entry[@"video"] : entry[@"audio"]);
+        NSData *bd = [bodyStr dataUsingEncoding:NSUTF8StringEncoding];
+        NSString *hdr = [NSString stringWithFormat:
+            @"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
+            (unsigned long)[bd length]];
+        NSData *hd = [hdr dataUsingEncoding:NSUTF8StringEncoding];
+        YTVSendAll(cli, [hd bytes], [hd length]);
+        YTVSendAll(cli, [bd bytes], [bd length]);
+        close(cli);
+        return;
+    }
+
+    if ([filePart isEqualToString:@"seg/v.mp4"] || [filePart isEqualToString:@"seg/a.mp4"]) {
+        BOOL isV = [filePart isEqualToString:@"seg/v.mp4"];
+        NSString *cdn = isV ? entry[@"vUrl"] : entry[@"aUrl"];
+        long long tot = isV ? [entry[@"vLen"] longLongValue] : [entry[@"aLen"] longLongValue];
+        NSString *ua = entry[@"ua"];
+        NSString *rngVal = [rangeHdr hasPrefix:@"bytes="] ? [rangeHdr substringFromIndex:6] : @"0-1023";
+        NSString *fetchUrl = [NSString stringWithFormat:@"%@&range=%@", cdn, rngVal];
+        NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:fetchUrl]];
+        rq.timeoutInterval = 12.0;
+        if (ua) [rq setValue:ua forHTTPHeaderField:@"User-Agent"];
+
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block NSData *segD = nil;
+        [[gYTVProxySession dataTaskWithRequest:rq completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+            NSInteger sc = [r isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)r statusCode] : 0;
+            if (sc >= 200 && sc < 300) segD = d;
+            dispatch_semaphore_signal(sem);
+        }] resume];
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12.0 * NSEC_PER_SEC)));
+
+        if (segD && [segD length] > 0) {
+            NSArray *rp = [rngVal componentsSeparatedByString:@"-"];
+            long long s = ([rp count] > 0) ? [rp[0] longLongValue] : 0;
+            long long e = s + (long long)[segD length] - 1;
+            long long finalTot = (tot > e) ? tot : (e + 1);
+            NSString *hdr = [NSString stringWithFormat:
+                @"HTTP/1.1 206 Partial Content\r\nContent-Type: %@\r\nContent-Range: bytes %lld-%lld/%lld\r\nContent-Length: %lu\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                isV ? @"video/mp4" : @"audio/mp4", s, e, finalTot, (unsigned long)[segD length]];
+            NSData *hd = [hdr dataUsingEncoding:NSUTF8StringEncoding];
+            YTVSendAll(cli, [hd bytes], [hd length]);
+            YTVSendAll(cli, [segD bytes], [segD length]);
+        } else {
+            const char *r502 = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            YTVSendAll(cli, r502, strlen(r502));
+        }
+        close(cli);
+        return;
+    }
+
+    const char *r404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    YTVSendAll(cli, r404, strlen(r404));
+    close(cli);
+}
+
+static uint16_t YTVEnsureLocalHLSServer(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        YTVEnsurePlayerLock();
+        gYTVHLSStore = [[NSMutableDictionary alloc] init];
+        gYTVHLSKeys = [[NSMutableArray alloc] init];
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 12.0;
+        cfg.HTTPMaximumConnectionsPerHost = 6;
+        gYTVProxySession = [NSURLSession sessionWithConfiguration:cfg];
+
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        if (srv >= 0) {
+            int yes = 1;
+            setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+            struct sockaddr_in addr = {0};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(srv, 32) == 0) {
+                socklen_t alen = sizeof(addr);
+                if (getsockname(srv, (struct sockaddr *)&addr, &alen) == 0) {
+                    gYTVHLSPort = ntohs(addr.sin_port);
+                    gYTVHLSSrvSock = srv;
+                    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                        while (1) {
+                            int cli = accept(srv, NULL, NULL);
+                            if (cli < 0) break;
+                            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                                @autoreleasepool {
+                                    YTVHandleHLSClient(cli);
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    close(srv);
+                }
+            } else {
+                close(srv);
+            }
+        }
+    });
+    return gYTVHLSPort;
+}
+
+static int YTVObjCallInt(id obj, const char *selName, int defVal) {
+    if (!obj) return defVal;
+    SEL s = sel_registerName(selName);
+    Method m = class_getInstanceMethod(object_getClass(obj), s);
+    if (!m) return defVal;
+    return ((int (*)(id, SEL))method_getImplementation(m))(obj, s);
+}
+
+static BOOL YTVObjCallBool(id obj, const char *selName) {
+    if (!obj) return NO;
+    SEL s = sel_registerName(selName);
+    Method m = class_getInstanceMethod(object_getClass(obj), s);
+    if (!m) return NO;
+    return ((BOOL (*)(id, SEL))method_getImplementation(m))(obj, s);
+}
+
+static id YTVObjCallId(id obj, const char *selName) {
+    if (!obj) return nil;
+    SEL s = sel_registerName(selName);
+    Method m = class_getInstanceMethod(object_getClass(obj), s);
+    if (!m) return nil;
+    return ((id (*)(id, SEL))method_getImplementation(m))(obj, s);
+}
+
+typedef BOOL (*YTVOpenURLIMP)(id, SEL, id, id, id, id);
+static YTVOpenURLIMP orig_ytv_openURL = NULL;
+static BOOL hook_ytv_openURL(id self, SEL _cmd, id app, id url, id srcApp, id ann) {
+    if (!orig_ytv_openURL) return NO;
+    return orig_ytv_openURL(self, _cmd, app, url, srcApp ?: @"com.apple.springboard", ann ?: @{});
+}
+
+__attribute__((constructor))
+static void YTVOpenURLGuardInit(void) {
+    Class appDel = NSClassFromString(@"YTAppDelegate");
+    if (appDel) {
+        Method m = class_getInstanceMethod(appDel, @selector(application:openURL:sourceApplication:annotation:));
+        if (m) {
+            orig_ytv_openURL = (YTVOpenURLIMP)method_getImplementation(m);
+            method_setImplementation(m, (IMP)hook_ytv_openURL);
+        }
+    }
+}
+
+static id YTVBuildStreamObject(NSURL *url, NSString *mime, NSInteger formatCode) {
+    Class ytStream = NSClassFromString(@"YTStream");
+    if (!ytStream || !url) return nil;
+    if ([ytStream respondsToSelector:@selector(streamWithURL:MIMEType:format:)]) {
+        return [ytStream streamWithURL:url MIMEType:mime format:formatCode];
+    }
+    if ([ytStream respondsToSelector:@selector(streamWithURL:format:encrypted:precached:)]) {
+        return [ytStream streamWithURL:url format:formatCode encrypted:NO precached:NO];
+    }
+    return nil;
+}
+
+static BOOL YTVAssignStreamsToVideo(id videoObj, NSArray *newStreams) {
+    if (!videoObj || !newStreams || [newStreams count] == 0) return NO;
+    id cur = [videoObj respondsToSelector:@selector(streams)] ? [videoObj streams] : nil;
+    if ([cur isKindOfClass:[NSMutableArray class]]) {
+        [(NSMutableArray *)cur removeAllObjects];
+        [(NSMutableArray *)cur addObjectsFromArray:newStreams];
+        return [[videoObj streams] count] > 0;
+    }
+    Ivar iv = class_getInstanceVariable(object_getClass(videoObj), "_streams");
+    if (iv) {
+        object_setIvar(videoObj, iv, [newStreams mutableCopy]);
+        return [[videoObj streams] count] > 0;
+    }
+    return NO;
+}
+
+static NSInteger YTVProgressiveFormatCode(NSDictionary *item) {
+    NSInteger h = [item[@"height"] respondsToSelector:@selector(integerValue)] ? [item[@"height"] integerValue] : 0;
+    NSInteger itag = [item[@"itag"] respondsToSelector:@selector(integerValue)] ? [item[@"itag"] integerValue] : 0;
+    if (h <= 0) {
+        if (itag == 22 || itag == 37 || itag == 38) h = 720;
+        else if (itag == 18 || itag == 43) h = 360;
+        else if (itag == 36 || itag == 5) h = 240;
+        else if (itag == 17) h = 144;
+    }
+    if (h > 360) return 5;   // kYTStreamFormat720p
+    if (h > 240) return 4;   // kYTStreamFormat360p
+    if (h > 144) return 3;   // kYTStreamFormat240p
+    if (h > 0)   return 2;   // kYTStreamFormat144p
+    return 4;                // default 360p progressive
+}
+
+static NSArray *YTVExtractProgressiveStreams(NSDictionary *json) {
+    NSArray *fmts = json[@"streamingData"][@"formats"];
+    if (![fmts isKindOfClass:[NSArray class]] || [fmts count] == 0) return nil;
+    NSMutableArray *out = [NSMutableArray array];
+    for (id item in fmts) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSString *uStr = item[@"url"];
+        if (![uStr isKindOfClass:[NSString class]] || [uStr length] == 0) continue;
+        NSURL *u = [NSURL URLWithString:uStr];
+        NSInteger fmtCode = YTVProgressiveFormatCode(item);
+        id st = YTVBuildStreamObject(u, @"video/mp4", fmtCode);
+        if (st) [out addObject:st];
+    }
+    return ([out count] > 0) ? out : nil;
+}
+
+static id (*orig_translateJSON)(id, SEL, id, NSError * __autoreleasing *) = NULL;
+static id hook_translateJSON(id self, SEL _cmd, id json, NSError * __autoreleasing *error) {
+    id res = orig_translateJSON ? orig_translateJSON(self, _cmd, json, error) : nil;
+    if (![json isKindOfClass:[NSDictionary class]]) return res;
+    NSDictionary *dict = (NSDictionary *)json;
+    BOOL isPlayer = (dict[@"playabilityStatus"] != nil || dict[@"streamingData"] != nil || dict[@"videoDetails"] != nil);
+    if (!isPlayer) return res;
+
+    NSArray *curStreams = (res && [res respondsToSelector:@selector(streams)]) ? [res streams] : nil;
+    if (res && [curStreams count] > 0) {
+        return res;
+    }
+
+    NSString *vid = [dict[@"videoDetails"][@"videoId"] isKindOfClass:[NSString class]]
+        ? dict[@"videoDetails"][@"videoId"] : YTVGetLastPlayerVideoId();
+    if (!vid || [vid length] == 0) return res;
+
+    NSDictionary *ps = [dict[@"playabilityStatus"] isKindOfClass:[NSDictionary class]] ? dict[@"playabilityStatus"] : @{};
+    NSDictionary *sd = [dict[@"streamingData"] isKindOfClass:[NSDictionary class]] ? dict[@"streamingData"] : @{};
+    YTVLog(@"Player empty streams: vid=%@ status=%@ fmts=%lu hls=%d af=%lu",
+           vid,
+           ps[@"status"] ?: @"(nil)",
+           (unsigned long)([sd[@"formats"] isKindOfClass:[NSArray class]] ? [sd[@"formats"] count] : 0),
+           (sd[@"hlsManifestUrl"] != nil),
+           (unsigned long)([sd[@"adaptiveFormats"] isKindOfClass:[NSArray class]] ? [sd[@"adaptiveFormats"] count] : 0));
+
+    NSDictionary *bestAdaptiveJson = nil;
+    NSString *bestAdaptiveUA = @"com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip";
+    NSDictionary *tmpV = nil, *tmpA = nil;
+    if ([ps[@"status"] isEqual:@"OK"] && YTVPickAdaptiveVideoAndAudio(dict, &tmpV, &tmpA)) {
+        bestAdaptiveJson = dict;
+    }
+
+    NSArray *candidates = @[
+        @{
+            @"label": @"ANDROID_20.03",
+            @"ua": @"com.google.android.youtube/20.03.35 (Linux; U; Android 14) gzip",
+            @"client": @{ @"clientName": @"ANDROID", @"clientVersion": @"20.03.35", @"androidSdkVersion": @34, @"osName": @"Android", @"osVersion": @"14", @"platform": @"MOBILE", @"hl": @"vi", @"gl": @"VN" }
+        },
+        @{
+            @"label": @"ANDROID_20.51",
+            @"ua": @"com.google.android.youtube/20.51.39 (Linux; U; Android 15) gzip",
+            @"client": @{ @"clientName": @"ANDROID", @"clientVersion": @"20.51.39", @"androidSdkVersion": @35, @"osName": @"Android", @"osVersion": @"15", @"platform": @"MOBILE", @"hl": @"vi", @"gl": @"VN" }
+        },
+        @{
+            @"label": @"ANDROID_20.10_noctx",
+            @"ua": @"com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
+            @"client": @{ @"clientName": @"ANDROID", @"clientVersion": @"20.10.38", @"osName": @"Android", @"osVersion": @"11", @"platform": @"MOBILE", @"hl": @"vi", @"gl": @"VN" }
+        },
+        @{
+            @"label": @"IOS_21.08",
+            @"ua": @"com.google.ios.youtube/21.08.3 (iPhone; U; CPU iOS 18_5_0 like Mac OS X) gzip",
+            @"client": @{ @"clientName": @"IOS", @"clientVersion": @"21.08.3", @"osName": @"iPhone", @"osVersion": @"18.5.0.22F76", @"platform": @"MOBILE", @"hl": @"vi", @"gl": @"VN" }
+        }
+    ];
+
+    for (NSDictionary *candCfg in candidates) {
+        NSString *label = candCfg[@"label"];
+        NSString *ua = candCfg[@"ua"];
+        if ([label isEqualToString:@"IOS_21.08"] && bestAdaptiveJson != nil) {
+            // Only query IOS if we still lack usable adaptive streams
+            continue;
+        }
+        NSDictionary *cand = YTVFetchPlayerJSON(vid, candCfg[@"client"], ua);
+        if (!cand) continue;
+        NSString *cst = cand[@"playabilityStatus"][@"status"];
+        if (![cst isEqual:@"OK"]) continue;
+
+        if (!bestAdaptiveJson && YTVPickAdaptiveVideoAndAudio(cand, &tmpV, &tmpA)) {
+            bestAdaptiveJson = cand;
+            bestAdaptiveUA = ua;
+        }
+
+        NSArray *directStreams = YTVExtractProgressiveStreams(cand);
+        NSString *hlsStr = cand[@"streamingData"][@"hlsManifestUrl"];
+        BOOL hasHls = ([hlsStr isKindOfClass:[NSString class]] && [hlsStr length] > 0);
+
+        if (directStreams || hasHls) {
+            id rebuilt = orig_translateJSON ? orig_translateJSON(self, _cmd, cand, error) : nil;
+            NSArray *rs = YTVObjCallId(rebuilt, "streams");
+            BOOL rebuiltPlayable = YTVObjCallBool(rebuilt, "isPlayable");
+
+            // Upgrade format=1 progressive MP4s emitted by TubeReplacer to YouTube 2.0.0 progressive format codes (2..5)
+            // so MLStreamManifest populates bestProgressiveStream instead of treating the MP4 URL as HLS.
+            BOOL hasBadFmt1Mp4 = NO;
+            for (id st in rs) {
+                int fmt = YTVObjCallInt(st, "format", -1);
+                NSString *mm = YTVObjCallId(st, "MIMEType");
+                if (fmt == 1 && mm && [mm rangeOfString:@"mp4"].location != NSNotFound) {
+                    hasBadFmt1Mp4 = YES;
+                    break;
+                }
+            }
+            id target = rebuilt ?: res;
+            if (directStreams && target && ([rs count] == 0 || hasBadFmt1Mp4) && YTVAssignStreamsToVideo(target, directStreams)) {
+                if (error) *error = nil;
+                YTVLog(@"RESCUED vid=%@ via %@ progressive streams=%lu", vid, label, (unsigned long)[directStreams count]);
+                return target;
+            }
+            if (rebuilt && [rs count] > 0 && rebuiltPlayable) {
+                if (error) *error = nil;
+                YTVLog(@"RESCUED vid=%@ via %@ rebuilt streams=%lu", vid, label, (unsigned long)[rs count]);
+                return rebuilt;
+            }
+            if (hasHls && target) {
+                id hlsSt = YTVBuildStreamObject([NSURL URLWithString:hlsStr], @"application/x-mpegURL", 1);
+                if (hlsSt && YTVAssignStreamsToVideo(target, @[hlsSt])) {
+                    if (error) *error = nil;
+                    YTVLog(@"RESCUED vid=%@ via %@ hls", vid, label);
+                    return target;
+                }
+            }
+        }
+    }
+
+    // Fallback Layer 2: Synthesize fMP4 HLS proxy from adaptiveFormats (avc1 + mp4a)
+    if (bestAdaptiveJson && YTVPickAdaptiveVideoAndAudio(bestAdaptiveJson, &tmpV, &tmpA)) {
+        uint16_t port = YTVEnsureLocalHLSServer();
+        if (port > 0) {
+            NSString *key = [[NSUUID UUID] UUIDString];
+            NSString *vSegUri = [NSString stringWithFormat:@"http://127.0.0.1:%u/hls/%@/seg/v.mp4", port, key];
+            NSString *aSegUri = [NSString stringWithFormat:@"http://127.0.0.1:%u/hls/%@/seg/a.mp4", port, key];
+            NSString *vM3U = YTVBuildAdaptiveMediaM3U8(tmpV, bestAdaptiveUA, vSegUri);
+            NSString *aM3U = YTVBuildAdaptiveMediaM3U8(tmpA, bestAdaptiveUA, aSegUri);
+            if (vM3U && aM3U) {
+                NSString *vc = YTVExtractCodecString(tmpV[@"mimeType"]);
+                NSString *ac = YTVExtractCodecString(tmpA[@"mimeType"]);
+                NSString *codecAttr = ([vc length] > 0 && [ac length] > 0)
+                    ? [NSString stringWithFormat:@",CODECS=\"%@,%@\"", vc, ac] : @"";
+                NSString *master = [NSString stringWithFormat:
+                    @"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n"
+                    "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio.m3u8\"\n"
+                    "#EXT-X-STREAM-INF:BANDWIDTH=%@%@,RESOLUTION=%@x%@,AUDIO=\"aud\"\n"
+                    "video.m3u8\n",
+                    tmpV[@"bitrate"] ?: @1200000, codecAttr, tmpV[@"width"] ?: @854, tmpV[@"height"] ?: @480];
+
+                YTVEnsurePlayerLock();
+                @synchronized (gYTVPlayerLock) {
+                    gYTVHLSStore[key] = @{
+                        @"master": master,
+                        @"video": vM3U,
+                        @"audio": aM3U,
+                        @"vUrl": tmpV[@"url"],
+                        @"aUrl": tmpA[@"url"],
+                        @"vLen": tmpV[@"contentLength"] ?: @0,
+                        @"aLen": tmpA[@"contentLength"] ?: @0,
+                        @"ua": bestAdaptiveUA,
+                    };
+                    [gYTVHLSKeys addObject:key];
+                    while ([gYTVHLSKeys count] > 8) {
+                        NSString *oldKey = gYTVHLSKeys[0];
+                        [gYTVHLSKeys removeObjectAtIndex:0];
+                        [gYTVHLSStore removeObjectForKey:oldKey];
+                    }
+                }
+
+                id targetVideo = res;
+                if (bestAdaptiveJson != dict && orig_translateJSON) {
+                    id tmpTarget = orig_translateJSON(self, _cmd, bestAdaptiveJson, error);
+                    if (tmpTarget) targetVideo = tmpTarget;
+                }
+                NSURL *masterURL = [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%u/hls/%@/master.m3u8", port, key]];
+                id hlsStream = YTVBuildStreamObject(masterURL, @"application/x-mpegURL", 1);
+                if (targetVideo && hlsStream && YTVAssignStreamsToVideo(targetVideo, @[hlsStream])) {
+                    if (error) *error = nil;
+                    YTVLog(@"RESCUED vid=%@ via AdaptiveHLS itag=%@+%@", vid, tmpV[@"itag"], tmpA[@"itag"]);
+                    return targetVideo;
+                }
+            }
+        }
+    }
+
+    return res;
+}
+
+static BOOL gYTVFeedHooked = NO;
+static void YTVTryHookTubeReplacerFeeds(void) {
+    if (gYTVFeedHooked) return;
+    Class vTrans = NSClassFromString(@"TRVideoTranslator");
+    Class fTrans = NSClassFromString(@"TRFeedTranslator");
+    if (!vTrans || !fTrans) return;
+    Class reqBuilder = NSClassFromString(@"TRRequestBuilder");
+    if (reqBuilder) {
+        Class reqMeta = object_getClass((id)reqBuilder);
+        if (reqMeta) {
+            MSHookMessageEx(reqMeta,
+                            @selector(playerBodyWithVideoId:poToken:signatureTimestamp:client:),
+                            (IMP)hook_playerBody,
+                            (IMP *)&orig_playerBody);
+        }
+    }
+    MSHookMessageEx(vTrans,
+                    @selector(translateJSON:error:),
+                    (IMP)hook_translateJSON,
+                    (IMP *)&orig_translateJSON);
+    MSHookMessageEx(vTrans,
+                    @selector(translateFeedItem:withContext:error:),
+                    (IMP)hook_translateFeedItem,
+                    (IMP *)&orig_translateFeedItem);
+    MSHookMessageEx(fTrans,
+                    @selector(extractItemsFromFeed:),
+                    (IMP)hook_extractItemsFromFeed,
+                    (IMP *)&orig_extractItemsFromFeed);
+    gYTVFeedHooked = YES;
+    YTVLog(@"Hooked TRRequestBuilder, TRVideoTranslator & TRFeedTranslator for stream rescue + feed polish");
+}
+
+// --- Remove "Trực tiếp" (Live) Row Cleanly from Hamburger Menu (YTGuideTableView) ---
+
+@interface NSObject (YTVGuideTableCompat)
+- (NSInteger)categoriesSection;
+@end
+
+static const void *kYTVShiftedIPKey = &kYTVShiftedIPKey;
+static NSIndexPath *YTVShiftGuideIP(id tableView, NSIndexPath *ip) {
+    if (!ip || objc_getAssociatedObject(ip, kYTVShiftedIPKey)) return ip;
+    NSInteger catSec = [tableView categoriesSection];
+    if (ip.section == catSec && ip.row >= 1) {
+        NSIndexPath *shifted = [NSIndexPath indexPathForRow:(ip.row + 1) inSection:ip.section];
+        objc_setAssociatedObject(shifted, kYTVShiftedIPKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return shifted;
+    }
+    return ip;
+}
+
+static BOOL hook_isLiveIndexPath(id self, SEL _cmd, NSIndexPath *ip) {
+    return NO;
+}
+
+static NSInteger (*orig_guideNumRows)(id, SEL, id, NSInteger) = NULL;
+static NSInteger hook_guideNumRows(id self, SEL _cmd, id tv, NSInteger section) {
+    NSInteger rows = orig_guideNumRows ? orig_guideNumRows(self, _cmd, tv, section) : 0;
+    if (section == [self categoriesSection] && rows > 1) {
+        return rows - 1;
+    }
+    return rows;
+}
+
+static id (*orig_guideCellForRow)(id, SEL, id, NSIndexPath *) = NULL;
+static id hook_guideCellForRow(id self, SEL _cmd, id tv, NSIndexPath *ip) {
+    return orig_guideCellForRow ? orig_guideCellForRow(self, _cmd, tv, YTVShiftGuideIP(self, ip)) : nil;
+}
+
+static CGFloat (*orig_guideHeightForRow)(id, SEL, id, NSIndexPath *) = NULL;
+static CGFloat hook_guideHeightForRow(id self, SEL _cmd, id tv, NSIndexPath *ip) {
+    return orig_guideHeightForRow ? orig_guideHeightForRow(self, _cmd, tv, YTVShiftGuideIP(self, ip)) : 48.0f;
+}
+
+static void (*orig_guideDidSelectRow)(id, SEL, id, NSIndexPath *) = NULL;
+static void hook_guideDidSelectRow(id self, SEL _cmd, id tv, NSIndexPath *ip) {
+    if (orig_guideDidSelectRow) {
+        orig_guideDidSelectRow(self, _cmd, tv, YTVShiftGuideIP(self, ip));
+    }
+}
+
+static NSInteger (*orig_feedEntryIndexWithIP)(id, SEL, NSIndexPath *) = NULL;
+static NSInteger hook_feedEntryIndexWithIP(id self, SEL _cmd, NSIndexPath *ip) {
+    return orig_feedEntryIndexWithIP ? orig_feedEntryIndexWithIP(self, _cmd, YTVShiftGuideIP(self, ip)) : 0;
+}
+
+static NSIndexPath *(*orig_ipForFeedEntryIndex)(id, SEL, NSInteger) = NULL;
+static NSIndexPath *hook_ipForFeedEntryIndex(id self, SEL _cmd, NSInteger idx) {
+    NSIndexPath *ip = orig_ipForFeedEntryIndex ? orig_ipForFeedEntryIndex(self, _cmd, idx) : nil;
+    if (ip && ip.section == [self categoriesSection] && ip.row >= 1) {
+        return [NSIndexPath indexPathForRow:(ip.row - 1) inSection:ip.section];
+    }
+    return ip;
+}
+
+// --- Modern YouTube Fullscreen Player Controls (Seek +-10s, Center Play/Pause, Speed, Screen Lock) ---
+
+@interface NSObject (YTVFullscreenCompat)
+- (NSInteger)playerViewLayout;
+- (UIView *)autoHideView;
+- (id)delegate;
+- (UIButton *)previousButton;
+- (UIButton *)nextButton;
+- (id)videoPlayerOverlayView;
+- (id)videoPlayerOverlayViewControllerDelegate;
+- (void)didPressPlay;
+- (void)didPressPause;
+- (void)didPressReplay;
+- (void)didStartScrubbing;
+- (void)didSeekToTime:(double)time;
+- (void)didEndScrubbing;
+- (double)currentVideoMediaTime;
+- (BOOL)isVideoFinished;
+- (void)resetAutoHideTimer;
+- (void)setMediaTime:(double)time;
+- (void)play;
+- (double)totalMediaTime;
+- (BOOL)isLive;
+@end
+
+static float gYTVPlaybackRate = 1.0f;
+static const void *kYTVFSControlsKey = &kYTVFSControlsKey;
+
+static UIImage *YTVDrawSeekIcon(BOOL forward, CGSize sz) {
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0f);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return nil;
+
+    [[UIColor whiteColor] setStroke];
+    [[UIColor whiteColor] setFill];
+
+    CGPoint c = CGPointMake(sz.width * 0.5f, sz.height * 0.5f);
+    CGFloat r = 16.5f;
+    UIBezierPath *arc = [UIBezierPath bezierPath];
+    arc.lineWidth = 2.2f;
+    arc.lineCapStyle = kCGLineCapRound;
+
+    if (forward) {
+        // Gap at top-right (-60deg..0deg), clockwise arc with arrowhead pointing right/down
+        [arc addArcWithCenter:c radius:r startAngle:(CGFloat)(-M_PI * 0.25) endAngle:(CGFloat)(M_PI * 1.40) clockwise:YES];
+        [arc stroke];
+        CGFloat ang = (CGFloat)(-M_PI * 0.25);
+        CGPoint tip = CGPointMake(c.x + r * cosf(ang), c.y + r * sinf(ang));
+        UIBezierPath *tri = [UIBezierPath bezierPath];
+        [tri moveToPoint:CGPointMake(tip.x + 3.0f, tip.y + 1.5f)];
+        [tri addLineToPoint:CGPointMake(tip.x - 5.5f, tip.y + 1.5f)];
+        [tri addLineToPoint:CGPointMake(tip.x + 1.5f, tip.y - 5.5f)];
+        [tri closePath];
+        [tri fill];
+    } else {
+        // Counter-clockwise arc with arrowhead at top-left
+        [arc addArcWithCenter:c radius:r startAngle:(CGFloat)(-M_PI * 0.75) endAngle:(CGFloat)(M_PI * 0.60) clockwise:NO];
+        [arc stroke];
+        CGFloat ang = (CGFloat)(-M_PI * 0.75);
+        CGPoint tip = CGPointMake(c.x + r * cosf(ang), c.y + r * sinf(ang));
+        UIBezierPath *tri = [UIBezierPath bezierPath];
+        [tri moveToPoint:CGPointMake(tip.x - 3.0f, tip.y + 1.5f)];
+        [tri addLineToPoint:CGPointMake(tip.x + 5.5f, tip.y + 1.5f)];
+        [tri addLineToPoint:CGPointMake(tip.x - 1.5f, tip.y - 5.5f)];
+        [tri closePath];
+        [tri fill];
+    }
+
+    NSString *num = @"10";
+    UIFont *font = [UIFont boldSystemFontOfSize:11.5f];
+    NSDictionary *attrs = @{NSFontAttributeName: font, NSForegroundColorAttributeName: [UIColor whiteColor]};
+    CGSize tsz = [num sizeWithAttributes:attrs];
+    [num drawAtPoint:CGPointMake(c.x - tsz.width * 0.5f, c.y - tsz.height * 0.5f + 0.5f) withAttributes:attrs];
+
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+}
+
+static UIImage *YTVDrawCenterTransportIcon(NSInteger mode, CGSize sz) {
+    // mode: 0 = Play triangle, 1 = Pause bars, 2 = Replay
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0f);
+    [[UIColor whiteColor] setFill];
+    [[UIColor whiteColor] setStroke];
+    CGPoint c = CGPointMake(sz.width * 0.5f, sz.height * 0.5f);
+
+    if (mode == 1) {
+        UIBezierPath *left = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(c.x - 9.0f, c.y - 11.5f, 6.0f, 23.0f) cornerRadius:1.8f];
+        UIBezierPath *right = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(c.x + 3.0f, c.y - 11.5f, 6.0f, 23.0f) cornerRadius:1.8f];
+        [left fill];
+        [right fill];
+    } else if (mode == 2) {
+        CGFloat r = 13.5f;
+        UIBezierPath *arc = [UIBezierPath bezierPathWithArcCenter:c radius:r startAngle:(CGFloat)(-M_PI * 0.68) endAngle:(CGFloat)(M_PI * 0.92) clockwise:NO];
+        arc.lineWidth = 2.8f;
+        arc.lineCapStyle = kCGLineCapRound;
+        [arc stroke];
+        CGFloat ang = (CGFloat)(-M_PI * 0.68);
+        CGPoint tip = CGPointMake(c.x + r * cosf(ang), c.y + r * sinf(ang));
+        UIBezierPath *tri = [UIBezierPath bezierPath];
+        [tri moveToPoint:CGPointMake(tip.x - 3.0f, tip.y + 2.0f)];
+        [tri addLineToPoint:CGPointMake(tip.x + 6.5f, tip.y + 1.5f)];
+        [tri addLineToPoint:CGPointMake(tip.x - 1.5f, tip.y - 6.0f)];
+        [tri closePath];
+        [tri fill];
+    } else {
+        UIBezierPath *tri = [UIBezierPath bezierPath];
+        [tri moveToPoint:CGPointMake(c.x - 8.0f, c.y - 12.0f)];
+        [tri addLineToPoint:CGPointMake(c.x + 12.5f, c.y)];
+        [tri addLineToPoint:CGPointMake(c.x - 8.0f, c.y + 12.0f)];
+        [tri closePath];
+        [tri fill];
+    }
+
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+}
+
+static UIImage *YTVDrawPadlockIcon(BOOL unlocked, CGSize sz) {
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0f);
+    [[UIColor whiteColor] setStroke];
+    [[UIColor whiteColor] setFill];
+
+    CGRect body = CGRectMake(2.5f, 6.2f, 9.0f, 6.3f);
+    UIBezierPath *bpath = [UIBezierPath bezierPathWithRoundedRect:body cornerRadius:1.4f];
+    [bpath fill];
+
+    UIBezierPath *shackle = [UIBezierPath bezierPath];
+    shackle.lineWidth = 1.6f;
+    if (unlocked) {
+        [shackle addArcWithCenter:CGPointMake(9.5f, 5.2f) radius:2.7f startAngle:(CGFloat)M_PI endAngle:(CGFloat)(M_PI * 2.0) clockwise:YES];
+        [shackle moveToPoint:CGPointMake(6.8f, 5.2f)];
+        [shackle addLineToPoint:CGPointMake(6.8f, 6.4f)];
+    } else {
+        [shackle addArcWithCenter:CGPointMake(7.0f, 5.2f) radius:2.7f startAngle:(CGFloat)M_PI endAngle:(CGFloat)(M_PI * 2.0) clockwise:YES];
+        [shackle moveToPoint:CGPointMake(4.3f, 5.2f)];
+        [shackle addLineToPoint:CGPointMake(4.3f, 6.4f)];
+        [shackle moveToPoint:CGPointMake(9.7f, 5.2f)];
+        [shackle addLineToPoint:CGPointMake(9.7f, 6.4f)];
+    }
+    [shackle stroke];
+
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+}
+
+@interface YTVFullscreenControlsHolder : NSObject
+@property (nonatomic, weak) UIView *overlayView;
+@property (nonatomic, strong) UIButton *rewindBtn;
+@property (nonatomic, strong) UIButton *centerPlayBtn;
+@property (nonatomic, strong) UIButton *forwardBtn;
+@property (nonatomic, strong) UIButton *speedBtn;
+@property (nonatomic, strong) UIButton *lockBtn;
+@property (nonatomic, strong) UIView *lockShieldView;
+@property (nonatomic, strong) UIButton *unlockPillBtn;
+@property (nonatomic, assign) NSInteger playMode; // 0=play, 1=pause, 2=replay
+@property (nonatomic, assign) BOOL screenLocked;
+@property (nonatomic, assign) NSInteger lockHintToken;
+@end
+
+static NSString *YTVFormatSpeedTitle(float rate) {
+    if (fabsf(rate - 1.25f) < 0.02f) return @"Tốc độ 1.25x";
+    if (fabsf(rate - 1.5f) < 0.02f) return @"Tốc độ 1.5x";
+    if (fabsf(rate - 2.0f) < 0.02f) return @"Tốc độ 2x";
+    if (fabsf(rate - 0.75f) < 0.02f) return @"Tốc độ 0.75x";
+    return @"Tốc độ 1x";
+}
+
+@implementation YTVFullscreenControlsHolder
+
+- (id)overlayController {
+    UIView *ov = self.overlayView;
+    if (!ov) return nil;
+    return [ov respondsToSelector:@selector(delegate)] ? [ov delegate] : YTVGetIvarId(ov, "_delegate");
+}
+
+- (id)playerViewController {
+    id ovc = [self overlayController];
+    if (!ovc) return nil;
+    if ([ovc respondsToSelector:@selector(videoPlayerOverlayViewControllerDelegate)]) {
+        return [ovc videoPlayerOverlayViewControllerDelegate];
+    }
+    return nil;
+}
+
+- (void)touchAutoHideReset {
+    id ovc = [self overlayController];
+    if (ovc && [ovc respondsToSelector:@selector(resetAutoHideTimer)]) {
+        [ovc resetAutoHideTimer];
+    }
+}
+
+- (void)ensureViewsCreated {
+    if (self.rewindBtn) return;
+
+    self.rewindBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.rewindBtn.tag = 9101;
+    self.rewindBtn.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.48f];
+    self.rewindBtn.layer.cornerRadius = 26.0f;
+    self.rewindBtn.clipsToBounds = YES;
+    [self.rewindBtn setImage:YTVDrawSeekIcon(NO, CGSizeMake(44.0f, 44.0f)) forState:UIControlStateNormal];
+    [self.rewindBtn addTarget:self action:@selector(onRewindTap) forControlEvents:UIControlEventTouchUpInside];
+
+    self.centerPlayBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.centerPlayBtn.tag = 9102;
+    self.centerPlayBtn.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.55f];
+    self.centerPlayBtn.layer.cornerRadius = 32.0f;
+    self.centerPlayBtn.clipsToBounds = YES;
+    self.playMode = 1;
+    [self.centerPlayBtn setImage:YTVDrawCenterTransportIcon(1, CGSizeMake(48.0f, 48.0f)) forState:UIControlStateNormal];
+    [self.centerPlayBtn addTarget:self action:@selector(onCenterPlayTap) forControlEvents:UIControlEventTouchUpInside];
+
+    self.forwardBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.forwardBtn.tag = 9103;
+    self.forwardBtn.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.48f];
+    self.forwardBtn.layer.cornerRadius = 26.0f;
+    self.forwardBtn.clipsToBounds = YES;
+    [self.forwardBtn setImage:YTVDrawSeekIcon(YES, CGSizeMake(44.0f, 44.0f)) forState:UIControlStateNormal];
+    [self.forwardBtn addTarget:self action:@selector(onForwardTap) forControlEvents:UIControlEventTouchUpInside];
+
+    self.speedBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.speedBtn.tag = 9104;
+    self.speedBtn.backgroundColor = [UIColor colorWithWhite:0.08f alpha:0.70f];
+    self.speedBtn.layer.cornerRadius = 15.0f;
+    self.speedBtn.layer.borderWidth = 1.0f;
+    self.speedBtn.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.25f].CGColor;
+    self.speedBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0f];
+    [self.speedBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [self.speedBtn setTitle:YTVFormatSpeedTitle(gYTVPlaybackRate) forState:UIControlStateNormal];
+    [self.speedBtn addTarget:self action:@selector(onSpeedTap) forControlEvents:UIControlEventTouchUpInside];
+
+    self.lockBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.lockBtn.tag = 9105;
+    self.lockBtn.backgroundColor = [UIColor colorWithWhite:0.08f alpha:0.70f];
+    self.lockBtn.layer.cornerRadius = 15.0f;
+    self.lockBtn.layer.borderWidth = 1.0f;
+    self.lockBtn.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.25f].CGColor;
+    self.lockBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0f];
+    [self.lockBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [self.lockBtn setImage:YTVDrawPadlockIcon(NO, CGSizeMake(14.0f, 14.0f)) forState:UIControlStateNormal];
+    [self.lockBtn setTitle:@" Khóa" forState:UIControlStateNormal];
+    [self.lockBtn addTarget:self action:@selector(onLockTap) forControlEvents:UIControlEventTouchUpInside];
+
+    self.lockShieldView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.lockShieldView.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.01f];
+    self.lockShieldView.hidden = YES;
+    self.lockShieldView.userInteractionEnabled = YES;
+    UITapGestureRecognizer *shieldTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onShieldTap)];
+    [self.lockShieldView addGestureRecognizer:shieldTap];
+
+    self.unlockPillBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.unlockPillBtn.tag = 9106;
+    self.unlockPillBtn.backgroundColor = [UIColor colorWithWhite:0.08f alpha:0.86f];
+    self.unlockPillBtn.layer.cornerRadius = 19.0f;
+    self.unlockPillBtn.layer.borderWidth = 1.2f;
+    self.unlockPillBtn.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.35f].CGColor;
+    self.unlockPillBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13.0f];
+    [self.unlockPillBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [self.unlockPillBtn setImage:YTVDrawPadlockIcon(YES, CGSizeMake(14.0f, 14.0f)) forState:UIControlStateNormal];
+    [self.unlockPillBtn setTitle:@" Đã khóa • Chạm để mở" forState:UIControlStateNormal];
+    [self.unlockPillBtn addTarget:self action:@selector(onUnlockTap) forControlEvents:UIControlEventTouchUpInside];
+    [self.lockShieldView addSubview:self.unlockPillBtn];
+}
+
+- (void)syncPlayIconFromPlayer {
+    id pvc = [self playerViewController];
+    id ml = YTVGetIvarId(pvc, "_player");
+    AVPlayer *avp = (AVPlayer *)YTVGetIvarId(ml, "_player");
+    if ([avp isKindOfClass:[AVPlayer class]]) {
+        NSInteger mode = (avp.rate > 0.0f) ? 1 : ((pvc && [pvc respondsToSelector:@selector(isVideoFinished)] && [pvc isVideoFinished]) ? 2 : 0);
+        if (mode != self.playMode) {
+            self.playMode = mode;
+            [self.centerPlayBtn setImage:YTVDrawCenterTransportIcon(mode, CGSizeMake(48.0f, 48.0f)) forState:UIControlStateNormal];
+        }
+    }
+}
+
+- (void)setPlayMode:(NSInteger)mode updateImage:(BOOL)update {
+    _playMode = mode;
+    if (update && self.centerPlayBtn) {
+        [self.centerPlayBtn setImage:YTVDrawCenterTransportIcon(mode, CGSizeMake(48.0f, 48.0f)) forState:UIControlStateNormal];
+    }
+}
+
+- (void)seekByDelta:(double)delta {
+    id pvc = [self playerViewController];
+    if (!pvc) return;
+    id ml = YTVGetIvarId(pvc, "_player");
+    if (ml && [ml respondsToSelector:@selector(isLive)] && [ml isLive]) return;
+
+    double cur = [pvc respondsToSelector:@selector(currentVideoMediaTime)] ? [pvc currentVideoMediaTime] : 0.0;
+    double dur = (ml && [ml respondsToSelector:@selector(totalMediaTime)]) ? [ml totalMediaTime] : 0.0;
+    double target = cur + delta;
+    if (target < 0.0) target = 0.0;
+    if (dur > 1.0 && target > dur - 0.5) target = dur - 0.5;
+
+    if ([pvc respondsToSelector:@selector(didStartScrubbing)]) [pvc didStartScrubbing];
+    if ([pvc respondsToSelector:@selector(didSeekToTime:)]) [pvc didSeekToTime:target];
+    if ([pvc respondsToSelector:@selector(didEndScrubbing)]) [pvc didEndScrubbing];
+
+    UIView *ov = self.overlayView;
+    if (ov && [ov respondsToSelector:@selector(setMediaTime:)]) {
+        [ov setMediaTime:target];
+    }
+    [self touchAutoHideReset];
+}
+
+- (void)onRewindTap { [self seekByDelta:-10.0]; }
+- (void)onForwardTap { [self seekByDelta:10.0]; }
+
+- (void)onCenterPlayTap {
+    id pvc = [self playerViewController];
+    if (!pvc) return;
+    id ml = YTVGetIvarId(pvc, "_player");
+    AVPlayer *avp = (AVPlayer *)YTVGetIvarId(ml, "_player");
+
+    BOOL playing = ([avp isKindOfClass:[AVPlayer class]] && avp.rate > 0.0f);
+    if (playing) {
+        if ([pvc respondsToSelector:@selector(didPressPause)]) [pvc didPressPause];
+        [self setPlayMode:0 updateImage:YES];
+    } else if ([pvc respondsToSelector:@selector(isVideoFinished)] && [pvc isVideoFinished]) {
+        if ([pvc respondsToSelector:@selector(didPressReplay)]) [pvc didPressReplay];
+        [self setPlayMode:1 updateImage:YES];
+    } else {
+        if ([pvc respondsToSelector:@selector(didPressPlay)]) [pvc didPressPlay];
+        [self setPlayMode:1 updateImage:YES];
+    }
+    [self touchAutoHideReset];
+}
+
+- (void)onSpeedTap {
+    if (fabsf(gYTVPlaybackRate - 1.0f) < 0.02f) gYTVPlaybackRate = 1.25f;
+    else if (fabsf(gYTVPlaybackRate - 1.25f) < 0.02f) gYTVPlaybackRate = 1.5f;
+    else if (fabsf(gYTVPlaybackRate - 1.5f) < 0.02f) gYTVPlaybackRate = 2.0f;
+    else if (fabsf(gYTVPlaybackRate - 2.0f) < 0.02f) gYTVPlaybackRate = 0.75f;
+    else gYTVPlaybackRate = 1.0f;
+
+    [self.speedBtn setTitle:YTVFormatSpeedTitle(gYTVPlaybackRate) forState:UIControlStateNormal];
+
+    id pvc = [self playerViewController];
+    id ml = YTVGetIvarId(pvc, "_player");
+    AVPlayer *avp = (AVPlayer *)YTVGetIvarId(ml, "_player");
+    if ([avp isKindOfClass:[AVPlayer class]] && avp.rate > 0.0f) {
+        avp.rate = gYTVPlaybackRate;
+    }
+    [self touchAutoHideReset];
+}
+
+- (void)flashUnlockPillHint {
+    self.unlockPillBtn.alpha = 1.0f;
+    self.unlockPillBtn.hidden = NO;
+    NSInteger tok = ++self.lockHintToken;
+    __weak YTVFullscreenControlsHolder *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        YTVFullscreenControlsHolder *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.screenLocked || strongSelf.lockHintToken != tok) return;
+        [UIView animateWithDuration:0.25 animations:^{
+            strongSelf.unlockPillBtn.alpha = 0.0f;
+        }];
+    });
+}
+
+- (void)applyScreenLocked:(BOOL)locked {
+    self.screenLocked = locked;
+    UIView *ov = self.overlayView;
+    UIView *hud = (ov && [ov respondsToSelector:@selector(autoHideView)]) ? [ov autoHideView] : nil;
+
+    if (locked) {
+        if (hud) {
+            hud.hidden = YES;
+            hud.userInteractionEnabled = NO;
+        }
+        self.lockShieldView.hidden = NO;
+        [ov bringSubviewToFront:self.lockShieldView];
+        [self flashUnlockPillHint];
+    } else {
+        self.lockHintToken++;
+        self.lockShieldView.hidden = YES;
+        self.unlockPillBtn.alpha = 0.0f;
+        if (hud) {
+            hud.hidden = NO;
+            hud.userInteractionEnabled = YES;
+        }
+    }
+}
+
+- (void)onLockTap { [self applyScreenLocked:YES]; }
+- (void)onShieldTap { [self flashUnlockPillHint]; }
+
+- (void)onUnlockTap {
+    [self applyScreenLocked:NO];
+    [self touchAutoHideReset];
+}
+
+- (void)layoutForOverlay:(UIView *)ov {
+    if (!ov) return;
+    [self ensureViewsCreated];
+
+    NSInteger layout = [ov respondsToSelector:@selector(playerViewLayout)] ? [ov playerViewLayout] : 0;
+    CGRect b = ov.bounds;
+    BOOL isFullscreen = (layout == 2 && b.size.width >= 480.0f && b.size.height >= 280.0f);
+
+    if (!isFullscreen) {
+        self.rewindBtn.hidden = YES;
+        self.centerPlayBtn.hidden = YES;
+        self.forwardBtn.hidden = YES;
+        self.speedBtn.hidden = YES;
+        self.lockBtn.hidden = YES;
+        if (self.screenLocked) {
+            [self applyScreenLocked:NO];
+        } else {
+            self.lockShieldView.hidden = YES;
+        }
+        return;
+    }
+
+    UIView *hud = [ov respondsToSelector:@selector(autoHideView)] ? [ov autoHideView] : nil;
+    if (!hud) hud = ov;
+
+    NSArray *btns = @[self.rewindBtn, self.centerPlayBtn, self.forwardBtn, self.speedBtn, self.lockBtn];
+    for (UIButton *btn in btns) {
+        if (btn.superview != hud) [hud addSubview:btn];
+        btn.hidden = NO;
+        [hud bringSubviewToFront:btn];
+    }
+    [self.speedBtn setTitle:YTVFormatSpeedTitle(gYTVPlaybackRate) forState:UIControlStateNormal];
+
+    if (self.lockShieldView.superview != ov) [ov addSubview:self.lockShieldView];
+    self.lockShieldView.frame = b;
+
+    UIView *playerBar = (UIView *)YTVGetIvarId(ov, "_playerBarView");
+    CGFloat barTop = (playerBar && !playerBar.hidden && playerBar.frame.size.height > 8.0f)
+        ? CGRectGetMinY(playerBar.frame)
+        : (b.size.height - 52.0f);
+
+    CGFloat cx = CGRectGetMidX(b);
+    CGFloat cy = MIN(CGRectGetMidY(b) - 4.0f, barTop * 0.50f);
+
+    self.centerPlayBtn.frame = CGRectMake(cx - 32.0f, cy - 32.0f, 64.0f, 64.0f);
+    self.rewindBtn.frame     = CGRectMake(cx - 104.0f - 26.0f, cy - 26.0f, 52.0f, 52.0f);
+    self.forwardBtn.frame    = CGRectMake(cx + 104.0f - 26.0f, cy - 26.0f, 52.0f, 52.0f);
+
+    // Keep playlist previousButton / nextButton clear of -10s / +10s if shown
+    UIButton *prevBtn = [ov respondsToSelector:@selector(previousButton)] ? [ov previousButton] : nil;
+    UIButton *nextBtn = [ov respondsToSelector:@selector(nextButton)] ? [ov nextButton] : nil;
+    if (prevBtn && !prevBtn.hidden && prevBtn.alpha > 0.05f && prevBtn.frame.size.width > 1.0f) {
+        CGRect pf = prevBtn.frame;
+        if (CGRectGetMaxX(pf) > CGRectGetMinX(self.rewindBtn.frame) - 14.0f) {
+            pf.origin.x = CGRectGetMinX(self.rewindBtn.frame) - pf.size.width - 22.0f;
+            pf.origin.y = cy - pf.size.height * 0.5f;
+            prevBtn.frame = pf;
+        }
+    }
+    if (nextBtn && !nextBtn.hidden && nextBtn.alpha > 0.05f && nextBtn.frame.size.width > 1.0f) {
+        CGRect nf = nextBtn.frame;
+        if (CGRectGetMinX(nf) < CGRectGetMaxX(self.forwardBtn.frame) + 14.0f) {
+            nf.origin.x = CGRectGetMaxX(self.forwardBtn.frame) + 22.0f;
+            nf.origin.y = cy - nf.size.height * 0.5f;
+            nextBtn.frame = nf;
+        }
+    }
+
+    CGFloat pillY = barTop - 42.0f;
+    if (pillY < cy + 44.0f) pillY = cy + 44.0f;
+    self.speedBtn.frame = CGRectMake(cx - 98.0f, pillY, 96.0f, 30.0f);
+    self.lockBtn.frame  = CGRectMake(cx + 6.0f,  pillY, 84.0f, 30.0f);
+    self.unlockPillBtn.frame = CGRectMake(cx - 115.0f, b.size.height - 86.0f, 230.0f, 38.0f);
+
+    if (self.screenLocked) {
+        [ov bringSubviewToFront:self.lockShieldView];
+        if (hud) {
+            hud.hidden = YES;
+            hud.userInteractionEnabled = NO;
+        }
+    }
+}
+
+@end
+
+static YTVFullscreenControlsHolder *YTVGetFSControls(UIView *ov) {
+    if (!ov) return nil;
+    YTVFullscreenControlsHolder *h = objc_getAssociatedObject(ov, kYTVFSControlsKey);
+    if (!h) {
+        h = [[YTVFullscreenControlsHolder alloc] init];
+        h.overlayView = ov;
+        objc_setAssociatedObject(ov, kYTVFSControlsKey, h, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return h;
+}
+
+static BOOL YTVIsRegularVideoOverlay(id ov) {
+    if (!ov || ![ov isKindOfClass:objc_getClass("YTVideoPlayerOverlayView")]) return NO;
+    if ([NSStringFromClass([ov class]) containsString:@"Ad"]) return NO;
+    id del = [ov respondsToSelector:@selector(delegate)] ? [ov delegate] : YTVGetIvarId(ov, "_delegate");
+    Class adOVC = objc_getClass("YTAdVideoPlayerOverlayViewController");
+    if (adOVC && del && [del isKindOfClass:adOVC]) return NO;
+    return YES;
+}
+
+static void (*orig_overlay_layoutSubviews)(id, SEL) = NULL;
+static void hook_overlay_layoutSubviews(id self, SEL _cmd) {
+    if (orig_overlay_layoutSubviews) orig_overlay_layoutSubviews(self, _cmd);
+    if (!YTVIsRegularVideoOverlay(self)) return;
+    YTVFullscreenControlsHolder *h = YTVGetFSControls((UIView *)self);
+    [h layoutForOverlay:(UIView *)self];
+    [h syncPlayIconFromPlayer];
+}
+
+static void (*orig_overlay_setLayout)(id, SEL, NSInteger) = NULL;
+static void hook_overlay_setLayout(id self, SEL _cmd, NSInteger layout) {
+    if (orig_overlay_setLayout) orig_overlay_setLayout(self, _cmd, layout);
+    if (!YTVIsRegularVideoOverlay(self)) return;
+    YTVFullscreenControlsHolder *h = YTVGetFSControls((UIView *)self);
+    [h layoutForOverlay:(UIView *)self];
+    [(UIView *)self setNeedsLayout];
+}
+
+static void (*orig_overlay_showPlay)(id, SEL) = NULL;
+static void hook_overlay_showPlay(id self, SEL _cmd) {
+    if (orig_overlay_showPlay) orig_overlay_showPlay(self, _cmd);
+    YTVFullscreenControlsHolder *h = objc_getAssociatedObject(self, kYTVFSControlsKey);
+    if (h) [h setPlayMode:0 updateImage:YES];
+}
+
+static void (*orig_overlay_showPause)(id, SEL) = NULL;
+static void hook_overlay_showPause(id self, SEL _cmd) {
+    if (orig_overlay_showPause) orig_overlay_showPause(self, _cmd);
+    YTVFullscreenControlsHolder *h = objc_getAssociatedObject(self, kYTVFSControlsKey);
+    if (h) [h setPlayMode:1 updateImage:YES];
+}
+
+static void (*orig_overlay_showReplay)(id, SEL) = NULL;
+static void hook_overlay_showReplay(id self, SEL _cmd) {
+    if (orig_overlay_showReplay) orig_overlay_showReplay(self, _cmd);
+    YTVFullscreenControlsHolder *h = objc_getAssociatedObject(self, kYTVFSControlsKey);
+    if (h) [h setPlayMode:2 updateImage:YES];
+}
+
+static BOOL (*orig_ovc_shouldReceiveTouch)(id, SEL, id, UITouch *) = NULL;
+static BOOL hook_ovc_shouldReceiveTouch(id self, SEL _cmd, id gr, UITouch *touch) {
+    if (touch && touch.view) {
+        UIView *v = touch.view;
+        while (v) {
+            if ([v isKindOfClass:[UIButton class]] && v.tag >= 9101 && v.tag <= 9199) {
+                return NO;
+            }
+            if ([v isKindOfClass:objc_getClass("YTVideoPlayerOverlayView")]) break;
+            v = v.superview;
+        }
+    }
+    return orig_ovc_shouldReceiveTouch ? orig_ovc_shouldReceiveTouch(self, _cmd, gr, touch) : YES;
+}
+
+static void (*orig_mlPlayer_play)(id, SEL) = NULL;
+static void hook_mlPlayer_play(id self, SEL _cmd) {
+    if (orig_mlPlayer_play) orig_mlPlayer_play(self, _cmd);
+    if (fabsf(gYTVPlaybackRate - 1.0f) < 0.02f) return;
+    id del = YTVGetIvarId(self, "_delegate");
+    id activeOVC = YTVGetIvarId(del, "_activePlayerOverlayViewController");
+    id videoOVC = YTVGetIvarId(del, "_videoPlayerOverlayViewController");
+    if (activeOVC && videoOVC && activeOVC == videoOVC) {
+        AVPlayer *avp = (AVPlayer *)YTVGetIvarId(self, "_player");
+        if ([avp isKindOfClass:[AVPlayer class]] && avp.rate > 0.0f && fabsf(avp.rate - gYTVPlaybackRate) > 0.01f) {
+            avp.rate = gYTVPlaybackRate;
+        }
+    }
+}
+
+static void (*orig_pvc_loadPlayer)(id, SEL, id, id, id) = NULL;
+static void hook_pvc_loadPlayer(id self, SEL _cmd, id data, id video, id cpn) {
+    gYTVPlaybackRate = 1.0f;
+    id ovc = YTVGetIvarId(self, "_videoPlayerOverlayViewController");
+    UIView *ov = [ovc respondsToSelector:@selector(videoPlayerOverlayView)] ? [ovc videoPlayerOverlayView] : nil;
+    YTVFullscreenControlsHolder *h = ov ? objc_getAssociatedObject(ov, kYTVFSControlsKey) : nil;
+    if (h) {
+        if (h.screenLocked) [h applyScreenLocked:NO];
+        [h.speedBtn setTitle:YTVFormatSpeedTitle(1.0f) forState:UIControlStateNormal];
+    }
+    if (orig_pvc_loadPlayer) orig_pvc_loadPlayer(self, _cmd, data, video, cpn);
+}
+
+static void YTVFullscreenControlsInit(void) {
+    Class overlayCls = objc_getClass("YTVideoPlayerOverlayView");
+    if (overlayCls) {
+        MSHookMessageEx(overlayCls, @selector(layoutSubviews), (IMP)hook_overlay_layoutSubviews, (IMP *)&orig_overlay_layoutSubviews);
+        MSHookMessageEx(overlayCls, @selector(setPlayerViewLayout:), (IMP)hook_overlay_setLayout, (IMP *)&orig_overlay_setLayout);
+        MSHookMessageEx(overlayCls, @selector(showPlayButton), (IMP)hook_overlay_showPlay, (IMP *)&orig_overlay_showPlay);
+        MSHookMessageEx(overlayCls, @selector(showPauseButton), (IMP)hook_overlay_showPause, (IMP *)&orig_overlay_showPause);
+        MSHookMessageEx(overlayCls, @selector(showReplayButton), (IMP)hook_overlay_showReplay, (IMP *)&orig_overlay_showReplay);
+    }
+
+    Class baseOVC = objc_getClass("YTPlayerOverlayViewController");
+    if (baseOVC) {
+        MSHookMessageEx(baseOVC, @selector(gestureRecognizer:shouldReceiveTouch:), (IMP)hook_ovc_shouldReceiveTouch, (IMP *)&orig_ovc_shouldReceiveTouch);
+    }
+
+    Class mlCls = objc_getClass("MLPlayer");
+    if (mlCls) {
+        MSHookMessageEx(mlCls, @selector(play), (IMP)hook_mlPlayer_play, (IMP *)&orig_mlPlayer_play);
+    }
+
+    Class pvcCls = objc_getClass("YTPlayerViewController");
+    if (pvcCls) {
+        MSHookMessageEx(pvcCls, @selector(loadPlayerWithData:video:CPN:), (IMP)hook_pvc_loadPlayer, (IMP *)&orig_pvc_loadPlayer);
+    }
+
+    YTVLog(@"Hooked modern YouTube fullscreen player controls (-10s/Play/+10s/Speed/Lock)");
+}
+
+__attribute__((constructor))
+static void YTVFeedFixInit(void) {
+    @autoreleasepool {
+        YTVFullscreenControlsInit();
+        Class guideTV = objc_getClass("YTGuideTableView");
+        if (guideTV) {
+            MSHookMessageEx(guideTV, @selector(isLiveIndexPath:), (IMP)hook_isLiveIndexPath, NULL);
+            MSHookMessageEx(guideTV, @selector(tableView:numberOfRowsInSection:), (IMP)hook_guideNumRows, (IMP *)&orig_guideNumRows);
+            MSHookMessageEx(guideTV, @selector(tableView:cellForRowAtIndexPath:), (IMP)hook_guideCellForRow, (IMP *)&orig_guideCellForRow);
+            MSHookMessageEx(guideTV, @selector(tableView:heightForRowAtIndexPath:), (IMP)hook_guideHeightForRow, (IMP *)&orig_guideHeightForRow);
+            MSHookMessageEx(guideTV, @selector(tableView:didSelectRowAtIndexPath:), (IMP)hook_guideDidSelectRow, (IMP *)&orig_guideDidSelectRow);
+            MSHookMessageEx(guideTV, @selector(feedEntryIndexWithIndexPath:), (IMP)hook_feedEntryIndexWithIP, (IMP *)&orig_feedEntryIndexWithIP);
+            MSHookMessageEx(guideTV, @selector(indexPathForFeedEntryIndex:), (IMP)hook_ipForFeedEntryIndex, (IMP *)&orig_ipForFeedEntryIndex);
+            YTVLog(@"Hooked YTGuideTableView to remove Live tab cleanly");
+        }
+
+        YTVTryHookTubeReplacerFeeds();
+        if (!gYTVFeedHooked) {
+            [[NSNotificationCenter defaultCenter] addObserverForName:NSBundleDidLoadNotification
+                                                              object:nil
+                                                               queue:nil
+                                                          usingBlock:^(NSNotification *note) {
+                YTVTryHookTubeReplacerFeeds();
+            }];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                YTVTryHookTubeReplacerFeeds();
+            });
+        }
+    }
+}
