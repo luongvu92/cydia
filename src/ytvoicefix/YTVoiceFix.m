@@ -2,6 +2,7 @@
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
+#import <MediaPlayer/MediaPlayer.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -41,6 +42,13 @@ static id YTVGetIvarId(id obj, const char *ivarName) {
     if (!enc || enc[0] != '@') return nil;
     return object_getIvar(obj, iv);
 }
+
+static int YTVGetIvarInt(id obj, const char *name);
+static double YTVObjCallDouble(id obj, SEL sel);
+static id YTVFindWatchVCFromPlayerVC(id pvc);
+static void YTVUpdateNowPlayingInfo(id pvcHint, BOOL force, int playingHint);
+static BOOL YTVHandleWatchDidPressNextFallback(id watchVC, id oldWS, NSString *curVid, BOOL allowForwardHistory, NSString *tag);
+static BOOL YTVHandleWatchDidPressPreviousFallback(id watchVC, id oldWS, NSString *curVid);
 
 static void YTVLog(NSString *fmt, ...) {
     va_list args;
@@ -2895,6 +2903,7 @@ static NSString *YTVFormatSpeedTitle(float rate) {
     if ([avp isKindOfClass:[AVPlayer class]] && avp.rate > 0.0f) {
         avp.rate = gYTVPlaybackRate;
     }
+    YTVUpdateNowPlayingInfo(pvc, YES, -1);
     [self touchAutoHideReset];
 }
 
@@ -3181,11 +3190,33 @@ static BOOL hook_ovc_shouldReceiveTouch(id self, SEL _cmd, id gr, UITouch *touch
     return orig_ovc_shouldReceiveTouch ? orig_ovc_shouldReceiveTouch(self, _cmd, gr, touch) : YES;
 }
 
+@interface NSObject (YTVRemoteMediaCompat)
+- (NSString *)ID;
+- (NSString *)title;
+- (NSString *)uploaderDisplayName;
+- (NSDictionary *)thumbnailURLs;
+- (unsigned int)duration;
+- (id)video;
+- (double)currentVideoMediaTime;
+- (double)totalMediaTime;
+- (void)didPressPlay;
+- (void)didPressPause;
+- (void)didPressNext;
+- (void)didPressPrevious;
+- (void)didSeekToTime:(double)time;
+- (BOOL)hasPreviousVideo;
+@end
+
 static id gYTVAutoNextLock = nil;
 static NSMutableArray *gYTVRecentVideoIDs = nil;
+static NSMutableArray *gYTVHistoryList = nil;
+static NSInteger gYTVHistoryIdx = -1;
+static __weak id gYTVActiveWatchVC = nil;
+static __weak id gYTVActivePlayerVC = nil;
 static NSString *gYTVAutoNextPendingForVid = nil;
 static CFAbsoluteTime gYTVAutoNextLastTriggerTime = 0;
 static CFAbsoluteTime gYTVAutoNextTransitionTime = 0;
+static CFAbsoluteTime gYTVRemoteNextCmdTime = 0;
 static NSInteger gYTVAutoNextFailCount = 0;
 static NSString *gYTVAutoNextLastErrVid = nil;
 static CFAbsoluteTime gYTVAutoNextLastErrTime = 0;
@@ -3195,6 +3226,18 @@ static UIBackgroundTaskIdentifier gYTVAutoNextBgTask = 0;
 static NSInteger gYTVAutoNextBgTaskSeq = 0;
 static BOOL gYTVBkgPrefCached = YES;
 static CFAbsoluteTime gYTVBkgPrefTime = 0;
+static NSString *gYTVArtworkVid = nil;
+static MPMediaItemArtwork *gYTVArtworkObj = nil;
+static NSString *gYTVArtworkLoadingVid = nil;
+static NSString *gYTVNowPlayingLastVid = nil;
+static double gYTVNowPlayingLastCur = -1.0;
+static float gYTVNowPlayingLastRate = -1.0f;
+static CFAbsoluteTime gYTVNowPlayingLastSyncTime = 0.0;
+static BOOL gYTVNowPlayingHadArt = NO;
+static BOOL gYTVNowPlayingLastPlaying = NO;
+static BOOL gYTVNavigatingHistory = NO;
+static NSString *gYTVNavigatingVid = nil;
+static CFAbsoluteTime gYTVNavigatingTs = 0.0;
 
 static const void *kYTVAVPBoundaryObsKey = &kYTVAVPBoundaryObsKey;
 static const void *kYTVBoundaryAttachedKey = &kYTVBoundaryAttachedKey;
@@ -3206,6 +3249,8 @@ static void YTVEnsureAutoNextState(void) {
     dispatch_once(&onceToken, ^{
         gYTVAutoNextLock = [[NSObject alloc] init];
         gYTVRecentVideoIDs = [[NSMutableArray alloc] init];
+        gYTVHistoryList = [[NSMutableArray alloc] init];
+        gYTVHistoryIdx = -1;
         gYTVAutoNextBgTask = UIBackgroundTaskInvalid;
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
         cfg.timeoutIntervalForRequest = 8.0;
@@ -3350,6 +3395,14 @@ static void YTVRemoveBoundaryObserverFromAVP(AVPlayer *avp) {
 
 static void YTVEnsureBoundaryEOFObserverForMLPlayer(id mlPlayer);
 
+static void (*orig_mlPlayer_pause)(id, SEL) = NULL;
+static void hook_mlPlayer_pause(id self, SEL _cmd) {
+    if (orig_mlPlayer_pause) orig_mlPlayer_pause(self, _cmd);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        YTVUpdateNowPlayingInfo(nil, YES, 0);
+    });
+}
+
 static void (*orig_mlPlayer_play)(id, SEL) = NULL;
 static void hook_mlPlayer_play(id self, SEL _cmd) {
     YTVForceBackgroundPlaybackAllowed(self);
@@ -3358,6 +3411,9 @@ static void hook_mlPlayer_play(id self, SEL _cmd) {
     if (orig_mlPlayer_play) orig_mlPlayer_play(self, _cmd);
     YTVDetachPlayerLayerIfBackground(self);
     YTVEnsureBoundaryEOFObserverForMLPlayer(self);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        YTVUpdateNowPlayingInfo(nil, YES, 1);
+    });
     if (fabsf(gYTVPlaybackRate - 1.0f) < 0.02f) return;
     id del = YTVGetIvarId(self, "_delegate");
     id activeOVC = YTVGetIvarId(del, "_activePlayerOverlayViewController");
@@ -3378,7 +3434,7 @@ static BOOL YTVGetIvarBool(id obj, const char *name) {
     return (*(const char *)(base + ivar_getOffset(iv))) != 0;
 }
 
-static void YTVRecordPlayedVideoID(NSString *vid) {
+static void YTVRecordPlayedVideoIDEx(NSString *vid, BOOL pushHistory) {
     if (![vid isKindOfClass:[NSString class]] || [vid length] == 0) return;
     YTVEnsureAutoNextState();
     @synchronized (gYTVAutoNextLock) {
@@ -3387,6 +3443,67 @@ static void YTVRecordPlayedVideoID(NSString *vid) {
         while ([gYTVRecentVideoIDs count] > 24) {
             [gYTVRecentVideoIDs removeObjectAtIndex:0];
         }
+        if (pushHistory) {
+            BOOL sameAsCur = (gYTVHistoryIdx >= 0 &&
+                              gYTVHistoryIdx < (NSInteger)[gYTVHistoryList count] &&
+                              [gYTVHistoryList[(NSUInteger)gYTVHistoryIdx] isEqualToString:vid]);
+            if (!sameAsCur) {
+                if (gYTVHistoryIdx >= 0 && gYTVHistoryIdx + 1 < (NSInteger)[gYTVHistoryList count]) {
+                    NSRange drop = NSMakeRange((NSUInteger)(gYTVHistoryIdx + 1),
+                                               [gYTVHistoryList count] - (NSUInteger)(gYTVHistoryIdx + 1));
+                    [gYTVHistoryList removeObjectsInRange:drop];
+                }
+                [gYTVHistoryList addObject:[vid copy]];
+                while ([gYTVHistoryList count] > 50) {
+                    [gYTVHistoryList removeObjectAtIndex:0];
+                    if (gYTVHistoryIdx > 0) gYTVHistoryIdx--;
+                }
+                gYTVHistoryIdx = (NSInteger)[gYTVHistoryList count] - 1;
+            }
+        }
+    }
+}
+
+static void YTVRecordPlayedVideoID(NSString *vid) {
+    YTVRecordPlayedVideoIDEx(vid, YES);
+}
+
+static NSString *YTVHistoryStepBackVideoID(NSString *curVid) {
+    YTVEnsureAutoNextState();
+    @synchronized (gYTVAutoNextLock) {
+        if ([gYTVHistoryList count] == 0) return nil;
+        if (gYTVHistoryIdx < 0 || gYTVHistoryIdx >= (NSInteger)[gYTVHistoryList count]) {
+            gYTVHistoryIdx = (NSInteger)[gYTVHistoryList count] - 1;
+        }
+        NSInteger idx = gYTVHistoryIdx - 1;
+        while (idx >= 0 && curVid && [gYTVHistoryList[(NSUInteger)idx] isEqualToString:curVid]) {
+            idx--;
+        }
+        if (idx < 0) return nil;
+        gYTVHistoryIdx = idx;
+        NSString *res = gYTVHistoryList[(NSUInteger)idx];
+        gYTVNavigatingHistory = YES;
+        gYTVNavigatingVid = [res copy];
+        gYTVNavigatingTs = CFAbsoluteTimeGetCurrent();
+        return res;
+    }
+}
+
+static NSString *YTVHistoryStepForwardVideoID(NSString *curVid) {
+    YTVEnsureAutoNextState();
+    @synchronized (gYTVAutoNextLock) {
+        if (gYTVHistoryIdx < 0) return nil;
+        NSInteger idx = gYTVHistoryIdx + 1;
+        while (idx < (NSInteger)[gYTVHistoryList count] && curVid && [gYTVHistoryList[(NSUInteger)idx] isEqualToString:curVid]) {
+            idx++;
+        }
+        if (idx >= (NSInteger)[gYTVHistoryList count]) return nil;
+        gYTVHistoryIdx = idx;
+        NSString *res = gYTVHistoryList[(NSUInteger)idx];
+        gYTVNavigatingHistory = YES;
+        gYTVNavigatingVid = [res copy];
+        gYTVNavigatingTs = CFAbsoluteTimeGetCurrent();
+        return res;
     }
 }
 
@@ -3508,7 +3625,7 @@ static void YTVCollectCandidateIDsFromNextJSON(id root, NSMutableArray *outIDs) 
     }
 }
 
-static BOOL YTVAdvanceWatchVCToVideoID(id watchVC, NSString *nextVidID, id src, BOOL autoplay, NSString *reasonTag, NSString *titleHint) {
+static BOOL YTVAdvanceWatchVCToVideoIDEx(id watchVC, NSString *nextVidID, id src, BOOL autoplay, NSString *reasonTag, NSString *titleHint, BOOL recordHistory) {
     if (!watchVC || ![nextVidID isKindOfClass:[NSString class]] || [nextVidID length] == 0) return NO;
     if (!YTVGetIvarId(watchVC, "_watchState")) {
         YTVLog(@"AutoNext aborted (%@): watchState already cleared", reasonTag ?: @"?");
@@ -3537,7 +3654,7 @@ static BOOL YTVAdvanceWatchVCToVideoID(id watchVC, NSString *nextVidID, id src, 
     @synchronized (gYTVAutoNextLock) {
         gYTVAutoNextTransitionTime = CFAbsoluteTimeGetCurrent();
     }
-    YTVRecordPlayedVideoID(nextVidID);
+    YTVRecordPlayedVideoIDEx(nextVidID, recordHistory);
 
     YTVBeginAutoNextBgTask(@"advance");
     YTVEnsurePlaybackAudioSession();
@@ -3545,6 +3662,10 @@ static BOOL YTVAdvanceWatchVCToVideoID(id watchVC, NSString *nextVidID, id src, 
            reasonTag ?: @"finish", nextVidID, autoplay, YTVIsAppInBackground() ? 1 : 0, titleHint ?: @"");
     ((void (*)(id, SEL, id, BOOL))objc_msgSend)(watchVC, @selector(setWatchState:autoplay:), nextWS, autoplay);
     return YES;
+}
+
+static BOOL YTVAdvanceWatchVCToVideoID(id watchVC, NSString *nextVidID, id src, BOOL autoplay, NSString *reasonTag, NSString *titleHint) {
+    return YTVAdvanceWatchVCToVideoIDEx(watchVC, nextVidID, src, autoplay, reasonTag, titleHint, YES);
 }
 
 static void YTVFetchNextAndAdvanceWatchVC(id watchVC, NSString *curVid, id src, NSString *reasonTag) {
@@ -3658,8 +3779,501 @@ static void YTVScheduleAutoNextForWatchVC(id watchVC, NSString *curVid, id src, 
     });
 }
 
+static id YTVFindActiveWatchVC(void) {
+    id w = gYTVActiveWatchVC;
+    if (w && YTVGetIvarId(w, "_watchState")) return w;
+    id p = gYTVActivePlayerVC;
+    if (p) {
+        w = YTVFindWatchVCFromPlayerVC(p);
+        if (w && YTVGetIvarId(w, "_watchState")) {
+            gYTVActiveWatchVC = w;
+            return w;
+        }
+    }
+    return nil;
+}
+
+static id YTVFindActivePlayerVC(void) {
+    id w = YTVFindActiveWatchVC();
+    if (w) {
+        id pFromW = YTVGetIvarId(w, "_playerViewController");
+        if (pFromW) {
+            gYTVActivePlayerVC = pFromW;
+            return pFromW;
+        }
+    }
+    id p = gYTVActivePlayerVC;
+    if (p && (YTVGetIvarId(p, "_player") || YTVObjCallId(p, "video") || YTVGetIvarId(p, "_video"))) {
+        return p;
+    }
+    return nil;
+}
+
+static NSURL *YTVBestThumbnailURLForVideo(id video, NSString *vid) {
+    if (video && [video respondsToSelector:@selector(thumbnailURLs)]) {
+        NSDictionary *thumbs = YTVObjCallId(video, "thumbnailURLs");
+        if ([thumbs isKindOfClass:[NSDictionary class]] && [thumbs count] > 0) {
+            NSArray *prefKeys = @[@"maxres", @"maxresdefault", @"standard", @"sddefault", @"high", @"hqdefault", @"hq", @"medium", @"default"];
+            for (NSString *k in prefKeys) {
+                id val = thumbs[k];
+                if ([val isKindOfClass:[NSURL class]]) return (NSURL *)val;
+                if ([val isKindOfClass:[NSString class]] && [(NSString *)val hasPrefix:@"http"]) {
+                    return [NSURL URLWithString:(NSString *)val];
+                }
+            }
+            for (id val in [thumbs allValues]) {
+                if ([val isKindOfClass:[NSURL class]]) return (NSURL *)val;
+                if ([val isKindOfClass:[NSString class]] && [(NSString *)val hasPrefix:@"http"]) {
+                    return [NSURL URLWithString:(NSString *)val];
+                }
+            }
+        }
+    }
+    if ([vid isKindOfClass:[NSString class]] && [vid length] > 0) {
+        return [NSURL URLWithString:[NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/hqdefault.jpg", vid]];
+    }
+    return nil;
+}
+
+static MPMediaItemArtwork *YTVBuildArtworkFromImage(UIImage *img) {
+    if (!img) return nil;
+    if ([MPMediaItemArtwork instancesRespondToSelector:@selector(initWithBoundsSize:requestHandler:)]) {
+        CGSize sz = (img.size.width > 1.0f && img.size.height > 1.0f) ? img.size : CGSizeMake(480.0f, 360.0f);
+        return [[MPMediaItemArtwork alloc] initWithBoundsSize:sz requestHandler:^UIImage *(CGSize requested) {
+            (void)requested;
+            return img;
+        }];
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return [[MPMediaItemArtwork alloc] initWithImage:img];
+#pragma clang diagnostic pop
+}
+
+static void YTVMaybeFetchArtworkForVideo(id video, NSString *vid) {
+    if (![vid isKindOfClass:[NSString class]] || [vid length] == 0) return;
+    YTVEnsureAutoNextState();
+    @synchronized (gYTVAutoNextLock) {
+        if ([gYTVArtworkVid isEqualToString:vid] && gYTVArtworkObj) return;
+        if ([gYTVArtworkLoadingVid isEqualToString:vid]) return;
+        gYTVArtworkLoadingVid = [vid copy];
+    }
+    NSURL *thumbURL = YTVBestThumbnailURLForVideo(video, vid);
+    if (!thumbURL) {
+        @synchronized (gYTVAutoNextLock) { gYTVArtworkLoadingVid = nil; }
+        return;
+    }
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:thumbURL];
+    req.timeoutInterval = 8.0;
+    [[gYTVAutoNextSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        (void)resp;
+        UIImage *img = (!err && [data length] > 0) ? [UIImage imageWithData:data] : nil;
+        MPMediaItemArtwork *art = img ? YTVBuildArtworkFromImage(img) : nil;
+        @synchronized (gYTVAutoNextLock) {
+            if ([gYTVArtworkLoadingVid isEqualToString:vid]) {
+                gYTVArtworkLoadingVid = nil;
+            }
+            if (art) {
+                gYTVArtworkVid = [vid copy];
+                gYTVArtworkObj = art;
+            }
+        }
+        if (art) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                YTVUpdateNowPlayingInfo(nil, YES, -1);
+            });
+        }
+    }] resume];
+}
+
+static void YTVUpdateNowPlayingInfo(id pvcHint, BOOL force, int playingHint) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            YTVUpdateNowPlayingInfo(pvcHint, force, playingHint);
+        });
+        return;
+    }
+    YTVEnsureAutoNextState();
+    id pvc = pvcHint ?: YTVFindActivePlayerVC();
+    if (!pvc) {
+        if (force) {
+            MPNowPlayingInfoCenter *center = [MPNowPlayingInfoCenter defaultCenter];
+            if (center.nowPlayingInfo) {
+                center.nowPlayingInfo = nil;
+            }
+            @synchronized (gYTVAutoNextLock) {
+                gYTVNowPlayingLastVid = nil;
+                gYTVNowPlayingLastCur = -1.0;
+                gYTVNowPlayingLastRate = -1.0f;
+                gYTVNowPlayingHadArt = NO;
+                gYTVNowPlayingLastPlaying = NO;
+            }
+        }
+        return;
+    }
+
+    id watchVC = YTVFindActiveWatchVC();
+    id video = YTVObjCallId(pvc, "video");
+    if (!video) video = YTVGetIvarId(pvc, "_video");
+    if (!video && watchVC) video = YTVGetIvarId(watchVC, "_video");
+
+    NSString *vid = video ? YTVObjCallId(video, "ID") : nil;
+    if ([vid length] == 0 && watchVC) vid = YTVWatchCurrentVideoID(watchVC);
+    if ([vid length] == 0) return;
+
+    id ml = YTVGetIvarId(pvc, "_player");
+    AVPlayer *avp = (AVPlayer *)YTVGetIvarId(ml, "_player");
+    int st = YTVGetIvarInt(pvc, "_state");
+    BOOL manPaused = ml ? YTVGetIvarBool(ml, "_manuallyPaused") : NO;
+    BOOL isPlaying = NO;
+    if (playingHint == 1) {
+        isPlaying = YES;
+    } else if (playingHint == 0) {
+        isPlaying = NO;
+    } else if ([avp isKindOfClass:[AVPlayer class]] && avp.rate > 0.01f) {
+        isPlaying = YES;
+    } else if (manPaused || st == 3) {
+        isPlaying = NO;
+    } else if (st == 2) {
+        isPlaying = YES;
+    } else {
+        isPlaying = gYTVNowPlayingLastPlaying;
+    }
+    gYTVNowPlayingLastPlaying = isPlaying;
+    float rate = isPlaying ? ((avp && avp.rate > 0.01f) ? avp.rate : gYTVPlaybackRate) : 0.0f;
+    if (isPlaying && rate < 0.05f) rate = 1.0f;
+
+    double cur = [pvc respondsToSelector:@selector(currentVideoMediaTime)] ? [pvc currentVideoMediaTime] : 0.0;
+    if ((!isfinite(cur) || cur <= 0.001) && ml && [ml respondsToSelector:@selector(currentMediaTime)]) {
+        double mlCur = YTVObjCallDouble(ml, @selector(currentMediaTime));
+        if (isfinite(mlCur) && mlCur > cur) cur = mlCur;
+    }
+    if (!isfinite(cur) || cur < 0.0) cur = 0.0;
+
+    double dur = [pvc respondsToSelector:@selector(totalMediaTime)] ? [pvc totalMediaTime] : 0.0;
+    if ((!isfinite(dur) || dur <= 0.5) && ml && [ml respondsToSelector:@selector(totalMediaTime)]) {
+        double mlDur = YTVObjCallDouble(ml, @selector(totalMediaTime));
+        if (isfinite(mlDur) && mlDur > dur) dur = mlDur;
+    }
+    if ((!isfinite(dur) || dur <= 0.5) && video && [video respondsToSelector:@selector(duration)]) {
+        unsigned int vd = ((unsigned int (*)(id, SEL))objc_msgSend)(video, @selector(duration));
+        if (vd > 0) dur = (double)vd;
+    }
+    if (!isfinite(dur) || dur < 0.0) dur = 0.0;
+    if (dur > 0.0 && cur > dur) cur = dur;
+
+    MPMediaItemArtwork *art = nil;
+    CFAbsoluteTime nowTs = CFAbsoluteTimeGetCurrent();
+    BOOL needArtworkFetch = NO;
+    @synchronized (gYTVAutoNextLock) {
+        if ([gYTVArtworkVid isEqualToString:vid] && gYTVArtworkObj) {
+            art = gYTVArtworkObj;
+        } else {
+            needArtworkFetch = YES;
+        }
+        if (!force &&
+            [gYTVNowPlayingLastVid isEqualToString:vid] &&
+            fabsf(gYTVNowPlayingLastRate - rate) < 0.02f &&
+            (art != nil) == gYTVNowPlayingHadArt) {
+            CFAbsoluteTime dt = nowTs - gYTVNowPlayingLastSyncTime;
+            double expected = gYTVNowPlayingLastCur + (double)gYTVNowPlayingLastRate * dt;
+            if (dt < 12.0 && fabs(cur - expected) < 2.5) {
+                return;
+            }
+        }
+        gYTVNowPlayingLastVid = [vid copy];
+        gYTVNowPlayingLastCur = cur;
+        gYTVNowPlayingLastRate = rate;
+        gYTVNowPlayingLastSyncTime = nowTs;
+        gYTVNowPlayingHadArt = (art != nil);
+    }
+
+    if (needArtworkFetch) {
+        YTVMaybeFetchArtworkForVideo(video, vid);
+    }
+
+    NSString *title = video ? YTVObjCallId(video, "title") : nil;
+    if (![title isKindOfClass:[NSString class]] || [title length] == 0) title = vid;
+    NSString *artist = video ? YTVObjCallId(video, "uploaderDisplayName") : nil;
+    if (![artist isKindOfClass:[NSString class]] || [artist length] == 0) artist = @"YouTube";
+
+    NSMutableDictionary *info = [NSMutableDictionary dictionary];
+    info[MPMediaItemPropertyTitle] = title;
+    info[MPMediaItemPropertyArtist] = artist;
+    info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(cur);
+    info[MPNowPlayingInfoPropertyPlaybackRate] = @(rate);
+    info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(gYTVPlaybackRate > 0.05f ? gYTVPlaybackRate : 1.0f);
+    if (dur > 0.0) {
+        info[MPMediaItemPropertyPlaybackDuration] = @(dur);
+    }
+    if (&MPNowPlayingInfoPropertyMediaType != NULL) {
+        info[MPNowPlayingInfoPropertyMediaType] = @(MPNowPlayingInfoMediaTypeAudio);
+    }
+    if (art) {
+        info[MPMediaItemPropertyArtwork] = art;
+    }
+    [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = info;
+}
+
+static void YTVRemoteExecuteOnMain(void (^block)(id watchVC, id pvc, id ml)) {
+    if (!block) return;
+    void (^runBlock)(void) = ^{
+        id watchVC = YTVFindActiveWatchVC();
+        id pvc = YTVFindActivePlayerVC();
+        id ml = pvc ? YTVGetIvarId(pvc, "_player") : nil;
+        block(watchVC, pvc, ml);
+    };
+    if ([NSThread isMainThread]) {
+        runBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), runBlock);
+    }
+}
+
+static MPRemoteCommandHandlerStatus YTVHandleRemotePlay(void) {
+    YTVRemoteExecuteOnMain(^(id watchVC, id pvc, id ml) {
+        (void)watchVC;
+        if (!pvc && !ml) return;
+        YTVForceBackgroundPlaybackAllowed(pvc);
+        YTVForceBackgroundPlaybackAllowed(ml);
+        YTVEnsurePlaybackAudioSession();
+        YTVDetachPlayerLayerIfBackground(ml);
+        BOOL finished = (pvc && [pvc respondsToSelector:@selector(isVideoFinished)] && [pvc isVideoFinished]);
+        if (finished && [pvc respondsToSelector:@selector(didPressReplay)]) {
+            [pvc didPressReplay];
+        } else if (pvc && [pvc respondsToSelector:@selector(didPressPlay)]) {
+            [pvc didPressPlay];
+        }
+        AVPlayer *avp = (AVPlayer *)YTVGetIvarId(ml, "_player");
+        if (ml && [ml respondsToSelector:@selector(play)] && (![avp isKindOfClass:[AVPlayer class]] || avp.rate < 0.01f)) {
+            ((void (*)(id, SEL))objc_msgSend)(ml, @selector(play));
+        }
+        YTVDetachPlayerLayerIfBackground(ml);
+        YTVUpdateNowPlayingInfo(pvc, YES, 1);
+    });
+    return YTVFindActivePlayerVC() ? MPRemoteCommandHandlerStatusSuccess : MPRemoteCommandHandlerStatusNoActionableNowPlayingItem;
+}
+
+static MPRemoteCommandHandlerStatus YTVHandleRemotePause(void) {
+    YTVRemoteExecuteOnMain(^(id watchVC, id pvc, id ml) {
+        (void)watchVC;
+        if (!pvc && !ml) return;
+        if (pvc && [pvc respondsToSelector:@selector(didPressPause)]) {
+            [pvc didPressPause];
+        } else if (ml && [ml respondsToSelector:@selector(pause)]) {
+            ((void (*)(id, SEL))objc_msgSend)(ml, @selector(pause));
+        }
+        YTVUpdateNowPlayingInfo(pvc, YES, 0);
+    });
+    return YTVFindActivePlayerVC() ? MPRemoteCommandHandlerStatusSuccess : MPRemoteCommandHandlerStatusNoActionableNowPlayingItem;
+}
+
+static MPRemoteCommandHandlerStatus YTVHandleRemoteTogglePlayPause(void) {
+    id pvc = YTVFindActivePlayerVC();
+    if (!pvc) return MPRemoteCommandHandlerStatusNoActionableNowPlayingItem;
+    id ml = YTVGetIvarId(pvc, "_player");
+    AVPlayer *avp = (AVPlayer *)YTVGetIvarId(ml, "_player");
+    BOOL isPlaying = ([avp isKindOfClass:[AVPlayer class]] && avp.rate > 0.01f);
+    return isPlaying ? YTVHandleRemotePause() : YTVHandleRemotePlay();
+}
+
+static MPRemoteCommandHandlerStatus YTVHandleRemoteNextTrack(void) {
+    id w = YTVFindActiveWatchVC();
+    if (!w) return MPRemoteCommandHandlerStatusNoActionableNowPlayingItem;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    YTVEnsureAutoNextState();
+    @synchronized (gYTVAutoNextLock) {
+        if ((now - gYTVRemoteNextCmdTime) < 0.35) {
+            return MPRemoteCommandHandlerStatusSuccess;
+        }
+        gYTVRemoteNextCmdTime = now;
+    }
+    YTVBeginAutoNextBgTask(@"remote-next");
+    YTVEnsurePlaybackAudioSession();
+    YTVRemoteExecuteOnMain(^(id watchVC, id pvc, id ml) {
+        (void)pvc; (void)ml;
+        if (!watchVC) {
+            YTVEndAutoNextBgTask();
+            return;
+        }
+        if ([watchVC respondsToSelector:@selector(didPressNext)]) {
+            [watchVC didPressNext];
+        } else {
+            NSString *curVid = YTVWatchCurrentVideoID(watchVC);
+            id oldWS = YTVGetIvarId(watchVC, "_watchState");
+            if (!YTVHandleWatchDidPressNextFallback(watchVC, oldWS, curVid, YES, @"remote-next")) {
+                YTVEndAutoNextBgTask();
+            }
+        }
+    });
+    return MPRemoteCommandHandlerStatusSuccess;
+}
+
+static MPRemoteCommandHandlerStatus YTVHandleRemotePreviousTrack(void) {
+    id w = YTVFindActiveWatchVC();
+    if (!w) return MPRemoteCommandHandlerStatusNoActionableNowPlayingItem;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    YTVEnsureAutoNextState();
+    @synchronized (gYTVAutoNextLock) {
+        if ((now - gYTVRemoteNextCmdTime) < 0.35) {
+            return MPRemoteCommandHandlerStatusSuccess;
+        }
+        gYTVRemoteNextCmdTime = now;
+    }
+    YTVBeginAutoNextBgTask(@"remote-prev");
+    YTVEnsurePlaybackAudioSession();
+    YTVRemoteExecuteOnMain(^(id watchVC, id pvc, id ml) {
+        (void)pvc; (void)ml;
+        if (!watchVC) {
+            YTVEndAutoNextBgTask();
+            return;
+        }
+        if ([watchVC respondsToSelector:@selector(didPressPrevious)]) {
+            [watchVC didPressPrevious];
+        } else {
+            NSString *curVid = YTVWatchCurrentVideoID(watchVC);
+            id oldWS = YTVGetIvarId(watchVC, "_watchState");
+            if (!YTVHandleWatchDidPressPreviousFallback(watchVC, oldWS, curVid)) {
+                YTVEndAutoNextBgTask();
+            }
+        }
+    });
+    return MPRemoteCommandHandlerStatusSuccess;
+}
+
+static MPRemoteCommandHandlerStatus YTVHandleRemoteSeekTo(NSTimeInterval pos) {
+    id pvc = YTVFindActivePlayerVC();
+    if (!pvc) return MPRemoteCommandHandlerStatusNoActionableNowPlayingItem;
+    YTVRemoteExecuteOnMain(^(id watchVC, id p2, id ml) {
+        (void)watchVC;
+        if (!p2) return;
+        if (ml && YTVObjCallBool(ml, "isLive")) return;
+        AVPlayer *avp = (AVPlayer *)YTVGetIvarId(ml, "_player");
+        BOOL wasPlaying = ([avp isKindOfClass:[AVPlayer class]] && avp.rate > 0.01f);
+        double target = isfinite(pos) && pos >= 0.0 ? pos : 0.0;
+        double dur = [p2 respondsToSelector:@selector(totalMediaTime)] ? [p2 totalMediaTime] : 0.0;
+        if (dur > 1.0 && target > dur - 0.5) target = dur - 0.5;
+        YTVForceBackgroundPlaybackAllowed(p2);
+        YTVForceBackgroundPlaybackAllowed(ml);
+        YTVEnsurePlaybackAudioSession();
+        if ([p2 respondsToSelector:@selector(didSeekToTime:)]) {
+            [p2 didSeekToTime:target];
+        } else if (ml && [ml respondsToSelector:@selector(seekToTime:)]) {
+            ((void (*)(id, SEL, double))objc_msgSend)(ml, @selector(seekToTime:), target);
+        }
+        if (wasPlaying) {
+            if (ml && [ml respondsToSelector:@selector(play)] && (![avp isKindOfClass:[AVPlayer class]] || avp.rate < 0.01f)) {
+                ((void (*)(id, SEL))objc_msgSend)(ml, @selector(play));
+            }
+            YTVDetachPlayerLayerIfBackground(ml);
+        }
+        YTVUpdateNowPlayingInfo(p2, YES, wasPlaying ? 1 : 0);
+    });
+    return MPRemoteCommandHandlerStatusSuccess;
+}
+
+static void (*orig_app_remoteControl)(id, SEL, UIEvent *) = NULL;
+static void hook_app_remoteControl(id self, SEL _cmd, UIEvent *event) {
+    if (event && event.type == UIEventTypeRemoteControl) {
+        switch (event.subtype) {
+            case UIEventSubtypeRemoteControlPlay:            YTVHandleRemotePlay(); return;
+            case UIEventSubtypeRemoteControlPause:           YTVHandleRemotePause(); return;
+            case UIEventSubtypeRemoteControlStop:            YTVHandleRemotePause(); return;
+            case UIEventSubtypeRemoteControlTogglePlayPause: YTVHandleRemoteTogglePlayPause(); return;
+            case UIEventSubtypeRemoteControlNextTrack:       YTVHandleRemoteNextTrack(); return;
+            case UIEventSubtypeRemoteControlPreviousTrack:   YTVHandleRemotePreviousTrack(); return;
+            default: break;
+        }
+    }
+    if (orig_app_remoteControl) orig_app_remoteControl(self, _cmd, event);
+}
+
+static void YTVSetupRemoteCommands(void) {
+    static dispatch_once_t rccOnce;
+    dispatch_once(&rccOnce, ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIApplication *app = [UIApplication sharedApplication];
+            if (app && [app respondsToSelector:@selector(beginReceivingRemoteControlEvents)]) {
+                [app beginReceivingRemoteControlEvents];
+            }
+        });
+
+        MPRemoteCommandCenter *rcc = [MPRemoteCommandCenter sharedCommandCenter];
+        if (!rcc) return;
+
+        rcc.playCommand.enabled = YES;
+        [rcc.playCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+            (void)e;
+            return YTVHandleRemotePlay();
+        }];
+
+        rcc.pauseCommand.enabled = YES;
+        [rcc.pauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+            (void)e;
+            return YTVHandleRemotePause();
+        }];
+
+        rcc.togglePlayPauseCommand.enabled = YES;
+        [rcc.togglePlayPauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+            (void)e;
+            return YTVHandleRemoteTogglePlayPause();
+        }];
+
+        rcc.nextTrackCommand.enabled = YES;
+        [rcc.nextTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+            (void)e;
+            return YTVHandleRemoteNextTrack();
+        }];
+
+        rcc.previousTrackCommand.enabled = YES;
+        [rcc.previousTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+            (void)e;
+            return YTVHandleRemotePreviousTrack();
+        }];
+
+        if ([rcc respondsToSelector:@selector(changePlaybackPositionCommand)] && rcc.changePlaybackPositionCommand) {
+            rcc.changePlaybackPositionCommand.enabled = YES;
+            [rcc.changePlaybackPositionCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+                MPChangePlaybackPositionCommandEvent *pe = (MPChangePlaybackPositionCommandEvent *)e;
+                return [pe respondsToSelector:@selector(positionTime)]
+                    ? YTVHandleRemoteSeekTo(pe.positionTime)
+                    : MPRemoteCommandHandlerStatusCommandFailed;
+            }];
+        }
+
+        // Disable 15s skip / rating / feedback so LockScreen displays clean Previous / Play-Pause / Next
+        rcc.skipForwardCommand.enabled = NO;
+        rcc.skipBackwardCommand.enabled = NO;
+        rcc.seekForwardCommand.enabled = NO;
+        rcc.seekBackwardCommand.enabled = NO;
+        rcc.likeCommand.enabled = NO;
+        rcc.dislikeCommand.enabled = NO;
+        rcc.bookmarkCommand.enabled = NO;
+    });
+}
+
+static void (*orig_baseWatch_setWatchState)(id, SEL, id, BOOL) = NULL;
+static void hook_baseWatch_setWatchState(id self, SEL _cmd, id ws, BOOL autoplay) {
+    gYTVActiveWatchVC = self;
+    if (orig_baseWatch_setWatchState) orig_baseWatch_setWatchState(self, _cmd, ws, autoplay);
+    id pvc = YTVGetIvarId(self, "_playerViewController");
+    if (pvc) gYTVActivePlayerVC = pvc;
+}
+
+static void (*orig_baseWatch_destroyPlayer)(id, SEL) = NULL;
+static void hook_baseWatch_destroyPlayer(id self, SEL _cmd) {
+    if (orig_baseWatch_destroyPlayer) orig_baseWatch_destroyPlayer(self, _cmd);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!YTVFindActivePlayerVC()) {
+            YTVUpdateNowPlayingInfo(nil, YES, 0);
+        }
+    });
+}
+
 static void (*orig_baseWatch_didFinishPlaying)(id, SEL, id) = NULL;
 static void hook_baseWatch_didFinishPlaying(id self, SEL _cmd, id pvc) {
+    gYTVActiveWatchVC = self;
+    if (pvc) gYTVActivePlayerVC = pvc;
     NSString *curVid = YTVWatchCurrentVideoID(self);
     id oldWS = YTVGetIvarId(self, "_watchState");
     id videoListVC = YTVGetIvarId(self, "_videoListViewController");
@@ -3727,34 +4341,95 @@ static BOOL hook_watchIPhone_shouldExitFS(id self, SEL _cmd) {
     return YES;
 }
 
+static BOOL YTVHandleWatchDidPressNextFallback(id watchVC, id oldWS, NSString *curVid, BOOL allowForwardHistory, NSString *tag) {
+    if (!watchVC || YTVGetIvarBool(watchVC, "_connectedToMDX")) return NO;
+    id newWS = YTVGetIvarId(watchVC, "_watchState");
+    if (newWS != oldWS || !YTVShouldTriggerSingleAutoNext(watchVC) || [curVid length] == 0) {
+        return NO;
+    }
+    id src = YTVObjCallId(oldWS, "source");
+    if (allowForwardHistory) {
+        NSString *fwdVid = YTVHistoryStepForwardVideoID(curVid);
+        if ([fwdVid length] > 0) {
+            return YTVAdvanceWatchVCToVideoIDEx(watchVC, fwdVid, src, YES, @"next-hist", nil, NO);
+        }
+    }
+    YTVScheduleAutoNextForWatchVC(watchVC, curVid, src, tag ?: @"next-btn");
+    return YES;
+}
+
+static BOOL YTVHandleWatchDidPressPreviousFallback(id watchVC, id oldWS, NSString *curVid) {
+    if (!watchVC || YTVGetIvarBool(watchVC, "_connectedToMDX")) return NO;
+    id newWS = YTVGetIvarId(watchVC, "_watchState");
+    if (newWS != oldWS || !YTVShouldTriggerSingleAutoNext(watchVC) || [curVid length] == 0) {
+        return NO;
+    }
+    id src = YTVObjCallId(oldWS, "source");
+    NSString *prevVid = YTVHistoryStepBackVideoID(curVid);
+    if ([prevVid length] > 0) {
+        return YTVAdvanceWatchVCToVideoIDEx(watchVC, prevVid, src, YES, @"prev-hist", nil, NO);
+    }
+    id pvc = YTVGetIvarId(watchVC, "_playerViewController") ?: gYTVActivePlayerVC;
+    id mlp = YTVGetIvarId(pvc, "_player");
+    if ([pvc respondsToSelector:@selector(didSeekToTime:)]) {
+        ((void (*)(id, SEL, double))objc_msgSend)(pvc, @selector(didSeekToTime:), 0.0);
+    } else if (mlp && [mlp respondsToSelector:@selector(seekToTime:)]) {
+        ((void (*)(id, SEL, double))objc_msgSend)(mlp, @selector(seekToTime:), 0.0);
+    }
+    YTVForceBackgroundPlaybackAllowed(pvc);
+    YTVForceBackgroundPlaybackAllowed(mlp);
+    YTVEnsurePlaybackAudioSession();
+    if ([pvc respondsToSelector:@selector(didPressPlay)]) {
+        ((void (*)(id, SEL))objc_msgSend)(pvc, @selector(didPressPlay));
+    } else if (mlp && [mlp respondsToSelector:@selector(play)]) {
+        ((void (*)(id, SEL))objc_msgSend)(mlp, @selector(play));
+    }
+    YTVDetachPlayerLayerIfBackground(mlp);
+    YTVUpdateNowPlayingInfo(pvc, YES, 1);
+    return YES;
+}
+
 static void (*orig_watchIPad_didPressNext)(id, SEL) = NULL;
 static void hook_watchIPad_didPressNext(id self, SEL _cmd) {
+    gYTVActiveWatchVC = self;
     id oldWS = YTVGetIvarId(self, "_watchState");
     NSString *curVid = YTVWatchCurrentVideoID(self);
     if (orig_watchIPad_didPressNext) orig_watchIPad_didPressNext(self, _cmd);
-    if (YTVGetIvarBool(self, "_connectedToMDX")) return;
-    id newWS = YTVGetIvarId(self, "_watchState");
-    if (newWS == oldWS && YTVShouldTriggerSingleAutoNext(self) && [curVid length] > 0) {
-        id src = YTVObjCallId(oldWS, "source");
-        YTVScheduleAutoNextForWatchVC(self, curVid, src, @"next-btn");
-    }
+    YTVHandleWatchDidPressNextFallback(self, oldWS, curVid, YES, @"next-btn");
 }
 
 static void (*orig_watchIPhone_didPressNext)(id, SEL) = NULL;
 static void hook_watchIPhone_didPressNext(id self, SEL _cmd) {
+    gYTVActiveWatchVC = self;
     id oldWS = YTVGetIvarId(self, "_watchState");
     NSString *curVid = YTVWatchCurrentVideoID(self);
     if (orig_watchIPhone_didPressNext) orig_watchIPhone_didPressNext(self, _cmd);
-    if (YTVGetIvarBool(self, "_connectedToMDX")) return;
-    id newWS = YTVGetIvarId(self, "_watchState");
-    if (newWS == oldWS && YTVShouldTriggerSingleAutoNext(self) && [curVid length] > 0) {
-        id src = YTVObjCallId(oldWS, "source");
-        YTVScheduleAutoNextForWatchVC(self, curVid, src, @"next-btn");
-    }
+    YTVHandleWatchDidPressNextFallback(self, oldWS, curVid, YES, @"next-btn");
+}
+
+static void (*orig_watchIPad_didPressPrevious)(id, SEL) = NULL;
+static void hook_watchIPad_didPressPrevious(id self, SEL _cmd) {
+    gYTVActiveWatchVC = self;
+    id oldWS = YTVGetIvarId(self, "_watchState");
+    NSString *curVid = YTVWatchCurrentVideoID(self);
+    if (orig_watchIPad_didPressPrevious) orig_watchIPad_didPressPrevious(self, _cmd);
+    YTVHandleWatchDidPressPreviousFallback(self, oldWS, curVid);
+}
+
+static void (*orig_watchIPhone_didPressPrevious)(id, SEL) = NULL;
+static void hook_watchIPhone_didPressPrevious(id self, SEL _cmd) {
+    gYTVActiveWatchVC = self;
+    id oldWS = YTVGetIvarId(self, "_watchState");
+    NSString *curVid = YTVWatchCurrentVideoID(self);
+    if (orig_watchIPhone_didPressPrevious) orig_watchIPhone_didPressPrevious(self, _cmd);
+    YTVHandleWatchDidPressPreviousFallback(self, oldWS, curVid);
 }
 
 static void (*orig_pvc_statePlaying)(id, SEL) = NULL;
 static void hook_pvc_statePlaying(id self, SEL _cmd) {
+    gYTVActivePlayerVC = self;
+    id watchVC = YTVFindWatchVCFromPlayerVC(self);
+    if (watchVC) gYTVActiveWatchVC = watchVC;
     YTVForceBackgroundPlaybackAllowed(self);
     id mlp = YTVGetIvarId(self, "_player");
     if (mlp) {
@@ -3771,6 +4446,57 @@ static void hook_pvc_statePlaying(id self, SEL _cmd) {
         gYTVAutoNextLastErrVid = nil;
         gYTVAutoNextLastErrTime = 0;
     }
+    YTVUpdateNowPlayingInfo(self, YES, 1);
+}
+
+static void (*orig_pvc_statePaused)(id, SEL) = NULL;
+static void hook_pvc_statePaused(id self, SEL _cmd) {
+    gYTVActivePlayerVC = self;
+    if (orig_pvc_statePaused) orig_pvc_statePaused(self, _cmd);
+    YTVUpdateNowPlayingInfo(self, YES, 0);
+}
+
+static void (*orig_pvc_stateFinished)(id, SEL) = NULL;
+static void hook_pvc_stateFinished(id self, SEL _cmd) {
+    gYTVActivePlayerVC = self;
+    if (orig_pvc_stateFinished) orig_pvc_stateFinished(self, _cmd);
+    YTVUpdateNowPlayingInfo(self, YES, 0);
+}
+
+static void (*orig_pvc_timeChanged)(id, SEL, double) = NULL;
+static void hook_pvc_timeChanged(id self, SEL _cmd, double t) {
+    if (orig_pvc_timeChanged) orig_pvc_timeChanged(self, _cmd, t);
+    gYTVActivePlayerVC = self;
+    YTVUpdateNowPlayingInfo(self, NO, -1);
+}
+
+static void (*orig_pvc_didSeekToTime)(id, SEL, double) = NULL;
+static void hook_pvc_didSeekToTime(id self, SEL _cmd, double t) {
+    gYTVActivePlayerVC = self;
+    if (orig_pvc_didSeekToTime) orig_pvc_didSeekToTime(self, _cmd, t);
+    YTVUpdateNowPlayingInfo(self, YES, -1);
+}
+
+static void (*orig_pvc_didPressPlay)(id, SEL) = NULL;
+static void hook_pvc_didPressPlay(id self, SEL _cmd) {
+    gYTVActivePlayerVC = self;
+    YTVForceBackgroundPlaybackAllowed(self);
+    YTVEnsurePlaybackAudioSession();
+    id mlp = YTVGetIvarId(self, "_player");
+    if (mlp) {
+        YTVForceBackgroundPlaybackAllowed(mlp);
+        YTVDetachPlayerLayerIfBackground(mlp);
+    }
+    if (orig_pvc_didPressPlay) orig_pvc_didPressPlay(self, _cmd);
+    if (mlp) YTVDetachPlayerLayerIfBackground(mlp);
+    YTVUpdateNowPlayingInfo(self, YES, 1);
+}
+
+static void (*orig_pvc_didPressPause)(id, SEL) = NULL;
+static void hook_pvc_didPressPause(id self, SEL _cmd) {
+    gYTVActivePlayerVC = self;
+    if (orig_pvc_didPressPause) orig_pvc_didPressPause(self, _cmd);
+    YTVUpdateNowPlayingInfo(self, YES, 0);
 }
 
 static void (*orig_pvc_readyToPlay)(id, SEL) = NULL;
@@ -3783,10 +4509,14 @@ static void hook_pvc_readyToPlay(id self, SEL _cmd) {
     }
     YTVEnsurePlaybackAudioSession();
     if (orig_pvc_readyToPlay) orig_pvc_readyToPlay(self, _cmd);
+    gYTVActivePlayerVC = self;
+    id watchVC = YTVFindWatchVCFromPlayerVC(self);
+    if (watchVC) gYTVActiveWatchVC = watchVC;
     if (mlp) {
         YTVDetachPlayerLayerIfBackground(mlp);
         YTVEnsureBoundaryEOFObserverForMLPlayer(mlp);
     }
+    YTVUpdateNowPlayingInfo(self, YES, -1);
 }
 
 static void (*orig_pvc_loadWithStreamManifest)(id, SEL, id, id, BOOL) = NULL;
@@ -3810,6 +4540,7 @@ static void hook_pvc_appDidEnterBackground(id self, SEL _cmd) {
     if (mlp) YTVForceBackgroundPlaybackAllowed(mlp);
     if (orig_pvc_appDidEnterBackground) orig_pvc_appDidEnterBackground(self, _cmd);
     if (mlp) YTVDetachPlayerLayerIfBackground(mlp);
+    YTVUpdateNowPlayingInfo(self, YES, -1);
 }
 
 static BOOL (*orig_pvc_bkgAllowed)(id, SEL) = NULL;
@@ -4125,10 +4856,27 @@ static void YTVAutoNextInit(void) {
         gYTVInBackground = NO;
     }];
 
+    YTVSetupRemoteCommands();
+
+    Class appDelCls = objc_getClass("YTAppDelegate");
+    if (appDelCls) {
+        if (class_getInstanceMethod(appDelCls, @selector(remoteControlReceivedWithEvent:))) {
+            MSHookMessageEx(appDelCls, @selector(remoteControlReceivedWithEvent:), (IMP)hook_app_remoteControl, (IMP *)&orig_app_remoteControl);
+        } else {
+            class_addMethod(appDelCls, @selector(remoteControlReceivedWithEvent:), (IMP)hook_app_remoteControl, "v@:@");
+        }
+    }
+
     Class baseWatch = objc_getClass("YTBaseWatchViewController");
     if (baseWatch) {
         if (class_getInstanceMethod(baseWatch, @selector(playerControllerDidFinishPlaying:))) {
             MSHookMessageEx(baseWatch, @selector(playerControllerDidFinishPlaying:), (IMP)hook_baseWatch_didFinishPlaying, (IMP *)&orig_baseWatch_didFinishPlaying);
+        }
+        if (class_getInstanceMethod(baseWatch, @selector(setWatchState:autoplay:))) {
+            MSHookMessageEx(baseWatch, @selector(setWatchState:autoplay:), (IMP)hook_baseWatch_setWatchState, (IMP *)&orig_baseWatch_setWatchState);
+        }
+        if (class_getInstanceMethod(baseWatch, @selector(destroyPlayerController))) {
+            MSHookMessageEx(baseWatch, @selector(destroyPlayerController), (IMP)hook_baseWatch_destroyPlayer, (IMP *)&orig_baseWatch_destroyPlayer);
         }
     }
     Class ipadWatch = objc_getClass("YTWatchViewController_iPad");
@@ -4139,6 +4887,9 @@ static void YTVAutoNextInit(void) {
         if (class_getInstanceMethod(ipadWatch, @selector(didPressNext))) {
             MSHookMessageEx(ipadWatch, @selector(didPressNext), (IMP)hook_watchIPad_didPressNext, (IMP *)&orig_watchIPad_didPressNext);
         }
+        if (class_getInstanceMethod(ipadWatch, @selector(didPressPrevious))) {
+            MSHookMessageEx(ipadWatch, @selector(didPressPrevious), (IMP)hook_watchIPad_didPressPrevious, (IMP *)&orig_watchIPad_didPressPrevious);
+        }
     }
     Class iphoneWatch = objc_getClass("YTWatchViewController_iPhone");
     if (iphoneWatch) {
@@ -4148,14 +4899,35 @@ static void YTVAutoNextInit(void) {
         if (class_getInstanceMethod(iphoneWatch, @selector(didPressNext))) {
             MSHookMessageEx(iphoneWatch, @selector(didPressNext), (IMP)hook_watchIPhone_didPressNext, (IMP *)&orig_watchIPhone_didPressNext);
         }
+        if (class_getInstanceMethod(iphoneWatch, @selector(didPressPrevious))) {
+            MSHookMessageEx(iphoneWatch, @selector(didPressPrevious), (IMP)hook_watchIPhone_didPressPrevious, (IMP *)&orig_watchIPhone_didPressPrevious);
+        }
     }
     Class pvcCls = objc_getClass("YTPlayerViewController");
     if (pvcCls) {
         if (class_getInstanceMethod(pvcCls, @selector(playerStateDidChangeToPlaying))) {
             MSHookMessageEx(pvcCls, @selector(playerStateDidChangeToPlaying), (IMP)hook_pvc_statePlaying, (IMP *)&orig_pvc_statePlaying);
         }
+        if (class_getInstanceMethod(pvcCls, @selector(playerStateDidChangeToPaused))) {
+            MSHookMessageEx(pvcCls, @selector(playerStateDidChangeToPaused), (IMP)hook_pvc_statePaused, (IMP *)&orig_pvc_statePaused);
+        }
+        if (class_getInstanceMethod(pvcCls, @selector(playerStateDidChangeToFinished))) {
+            MSHookMessageEx(pvcCls, @selector(playerStateDidChangeToFinished), (IMP)hook_pvc_stateFinished, (IMP *)&orig_pvc_stateFinished);
+        }
         if (class_getInstanceMethod(pvcCls, @selector(playerStateDidChangeToReadyToPlay))) {
             MSHookMessageEx(pvcCls, @selector(playerStateDidChangeToReadyToPlay), (IMP)hook_pvc_readyToPlay, (IMP *)&orig_pvc_readyToPlay);
+        }
+        if (class_getInstanceMethod(pvcCls, @selector(currentMediaTimeDidChangeToTime:))) {
+            MSHookMessageEx(pvcCls, @selector(currentMediaTimeDidChangeToTime:), (IMP)hook_pvc_timeChanged, (IMP *)&orig_pvc_timeChanged);
+        }
+        if (class_getInstanceMethod(pvcCls, @selector(didSeekToTime:))) {
+            MSHookMessageEx(pvcCls, @selector(didSeekToTime:), (IMP)hook_pvc_didSeekToTime, (IMP *)&orig_pvc_didSeekToTime);
+        }
+        if (class_getInstanceMethod(pvcCls, @selector(didPressPlay))) {
+            MSHookMessageEx(pvcCls, @selector(didPressPlay), (IMP)hook_pvc_didPressPlay, (IMP *)&orig_pvc_didPressPlay);
+        }
+        if (class_getInstanceMethod(pvcCls, @selector(didPressPause))) {
+            MSHookMessageEx(pvcCls, @selector(didPressPause), (IMP)hook_pvc_didPressPause, (IMP *)&orig_pvc_didPressPause);
         }
         if (class_getInstanceMethod(pvcCls, @selector(loadPlayerWithStreamManifest:deviceCapabilities:airPlayAllowed:))) {
             MSHookMessageEx(pvcCls, @selector(loadPlayerWithStreamManifest:deviceCapabilities:airPlayAllowed:), (IMP)hook_pvc_loadWithStreamManifest, (IMP *)&orig_pvc_loadWithStreamManifest);
@@ -4200,17 +4972,32 @@ static void YTVAutoNextInit(void) {
             MSHookMessageEx(mlCls, @selector(backgroundPlaybackAllowed), (IMP)hook_mlPlayer_bkgAllowed, (IMP *)&orig_mlPlayer_bkgAllowed);
         }
     }
-    YTVLog(@"Hooked single-video & playlist AutoNext on finish (+ bg layer/task, EOF boundary & error skip)");
+    YTVLog(@"Hooked single-video & playlist AutoNext on finish (+ bg layer/task, EOF boundary, error skip & LockScreen MediaRemote)");
 }
 
 static void (*orig_pvc_loadPlayer)(id, SEL, id, id, id) = NULL;
 static void hook_pvc_loadPlayer(id self, SEL _cmd, id data, id video, id cpn) {
+    gYTVActivePlayerVC = self;
+    id watchVC = YTVFindWatchVCFromPlayerVC(self);
+    if (watchVC) gYTVActiveWatchVC = watchVC;
     YTVForceBackgroundPlaybackAllowed(self);
     YTVEnsurePlaybackAudioSession();
     gYTVPlaybackRate = 1.0f;
     NSString *vid = YTVObjCallId(video, "ID");
     if ([vid isKindOfClass:[NSString class]] && [vid length] > 0) {
-        YTVRecordPlayedVideoID(vid);
+        BOOL pushHist = YES;
+        YTVEnsureAutoNextState();
+        @synchronized (gYTVAutoNextLock) {
+            if (gYTVNavigatingHistory &&
+                gYTVNavigatingVid &&
+                [gYTVNavigatingVid isEqualToString:vid] &&
+                (CFAbsoluteTimeGetCurrent() - gYTVNavigatingTs) < 8.0) {
+                pushHist = NO;
+            }
+            gYTVNavigatingHistory = NO;
+            gYTVNavigatingVid = nil;
+        }
+        YTVRecordPlayedVideoIDEx(vid, pushHist);
     }
     id ovc = YTVGetIvarId(self, "_videoPlayerOverlayViewController");
     UIView *ov = [ovc respondsToSelector:@selector(videoPlayerOverlayView)] ? [ovc videoPlayerOverlayView] : nil;
@@ -4220,6 +5007,7 @@ static void hook_pvc_loadPlayer(id self, SEL _cmd, id data, id video, id cpn) {
         [h.speedBtn setTitle:YTVFormatSpeedTitle(1.0f) forState:UIControlStateNormal];
     }
     if (orig_pvc_loadPlayer) orig_pvc_loadPlayer(self, _cmd, data, video, cpn);
+    YTVUpdateNowPlayingInfo(self, YES, -1);
 }
 
 static void YTVFullscreenControlsInit(void) {
@@ -4252,6 +5040,9 @@ static void YTVFullscreenControlsInit(void) {
     Class mlCls = objc_getClass("MLPlayer");
     if (mlCls) {
         MSHookMessageEx(mlCls, @selector(play), (IMP)hook_mlPlayer_play, (IMP *)&orig_mlPlayer_play);
+        if (class_getInstanceMethod(mlCls, @selector(pause))) {
+            MSHookMessageEx(mlCls, @selector(pause), (IMP)hook_mlPlayer_pause, (IMP *)&orig_mlPlayer_pause);
+        }
     }
 
     Class pvcCls = objc_getClass("YTPlayerViewController");

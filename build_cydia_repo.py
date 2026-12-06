@@ -62,11 +62,13 @@ PACKAGES_META = [
     {
         "id": "com.luongvu92.ytvoicefix",
         "name": "YouTube Legacy All-in-One Fix",
-        "version": "1.0.8",
+        "version": "1.0.9",
         "section": "Tweaks",
         "depends": "mobilesubstrate, firmware (>= 9.0)",
-        "short_desc": "Vá tìm kiếm giọng nói, cứu video lỗi luồng phát, tự chuyển bài khi hết, lọc feed & thêm nút Fullscreen cho YouTube v2.0.0.",
+        "short_desc": "Vá tìm kiếm giọng nói, cứu video lỗi, tự chuyển bài khi hết/tắt màn, thêm nút nhạc Màn hình khóa & vuốt từ trên xuống cho YouTube v2.0.0.",
         "highlights": [
+            "Hỗ trợ đầy đủ khung điều khiển nhạc trên Màn hình khóa (tắt màn bấm Home 1 lần) & tai nghe: hiển thị tên bài/kênh/ảnh thu nhỏ/tiến độ qua MPNowPlayingInfoCenter và bấm chuyển bài (>>), lùi bài (<< theo lịch sử nghe), Phát/Tạm dừng, Tua qua MPRemoteCommandCenter.",
+            "Thêm thẻ điều khiển nhạc YouTube ngay khi vuốt từ trên xuống (Trung tâm thông báo) qua YTSpringBoardMedia, tự né vùng liệt cảm ứng TouchDeadZone ở mọi hướng xoay và bấm mở nhanh YouTube.",
             "Tự động chuyển sang bài tiếp theo khi hết video đơn (Tìm kiếm / Trang chủ / Đề xuất) kể cả khi tắt màn hình/chạy nền hoặc danh sách phát lỗi, giữ nguyên Fullscreen và tự bỏ qua video hỏng.",
             "Sửa tìm kiếm giọng nói Google Speech v2 (khởi động mic tức thì, phát lại tiếng 'tích' speak_now khi bấm micro, không mất âm đầu, cắt cuối câu tự nhiên, hỗ trợ tiếng Việt & ngôn ngữ máy).",
             "Cứu các video báo 'Video đã bị xóa' / 'Không có luồng phát' bằng visitorData động + đa client (ANDROID/ANDROID_VR/IOS) + bộ ghép AdaptiveHLS cục bộ + hỗ trợ phiên đăng nhập YouTube + giảm spam rate-limit và hiển thị đúng lý do khi YouTube yêu cầu xác minh robot.",
@@ -573,6 +575,7 @@ async def _usb_connect():
 def sync_sources_from_tools():
     pairs = [
         ("ytvoicefix", os.path.join(ROOT_DIR, "tools", "yt_voice_fix", "YTVoiceFix.m"), os.path.join(ROOT_DIR, "tools", "yt_voice_fix", "YTVoiceFix.plist")),
+        ("ytvoicefix", os.path.join(ROOT_DIR, "tools", "yt_voice_fix", "YTSpringBoardMedia.m"), os.path.join(ROOT_DIR, "tools", "yt_voice_fix", "YTSpringBoardMedia.plist")),
         ("bottomswipehome", os.path.join(ROOT_DIR, "tools", "bottom_swipe_home", "BottomSwipeHome.m"), os.path.join(ROOT_DIR, "tools", "bottom_swipe_home", "BottomSwipeHome.plist")),
         ("touchdeadzone", os.path.join(ROOT_DIR, "tools", "touch_dead_zone", "TouchDeadZone.m"), os.path.join(ROOT_DIR, "tools", "touch_dead_zone", "TouchDeadZone.plist")),
     ]
@@ -626,7 +629,13 @@ def main():
     ytv_dylib = compile_universal_binary(
         ssh, "YTVoiceFix",
         os.path.join(REPO_DIR, "src", "ytvoicefix", "YTVoiceFix.m"),
-        ["Foundation", "UIKit", "CoreGraphics", "AVFoundation", "CoreMedia", "AudioToolbox", "CFNetwork"],
+        ["Foundation", "UIKit", "CoreGraphics", "AVFoundation", "CoreMedia", "MediaPlayer", "AudioToolbox", "CFNetwork"],
+        is_dylib=True,
+    )
+    ytsb_dylib = compile_universal_binary(
+        ssh, "YTSpringBoardMedia",
+        os.path.join(REPO_DIR, "src", "ytvoicefix", "YTSpringBoardMedia.m"),
+        ["Foundation", "UIKit", "CoreGraphics", "QuartzCore"],
         is_dylib=True,
     )
     bsh_dylib = compile_universal_binary(
@@ -666,23 +675,48 @@ def main():
     def setup_ytvf(s_ssh, sftp, st):
         upload_local_file(sftp, ytv_dylib, f"{st}/Library/MobileSubstrate/DynamicLibraries/YTVoiceFix.dylib")
         upload_local_file(sftp, os.path.join(REPO_DIR, "src", "ytvoicefix", "YTVoiceFix.plist"), f"{st}/Library/MobileSubstrate/DynamicLibraries/YTVoiceFix.plist")
+        upload_local_file(sftp, ytsb_dylib, f"{st}/Library/MobileSubstrate/DynamicLibraries/YTSpringBoardMedia.dylib")
+        upload_local_file(sftp, os.path.join(REPO_DIR, "src", "ytvoicefix", "YTSpringBoardMedia.plist"), f"{st}/Library/MobileSubstrate/DynamicLibraries/YTSpringBoardMedia.plist")
         upload_local_file(sftp, ytvf_setup, f"{st}/usr/libexec/ytvoicefix-setup")
         write_remote_bytes(sftp, f"{st}/Library/Application Support/YTVoiceFix/vi.lproj/GIPSpeech.strings", plistlib.dumps(VI_SPEECH, fmt=plistlib.FMT_BINARY))
-        postinst = """#!/bin/sh
+        postinst = """#!/bin/bash
 /usr/libexec/ytvoicefix-setup install || true
 killall -9 YouTube 2>/dev/null || true
+declare -a cydia
+cydia=($CYDIA)
+if [[ ${CYDIA+@} ]]; then
+    eval "echo 'finish:restart' >&${cydia[0]}"
+fi
 exit 0
 """
-        prerm = """#!/bin/sh
+        prerm = """#!/bin/bash
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     /usr/libexec/ytvoicefix-setup remove || true
     killall -9 YouTube 2>/dev/null || true
 fi
 exit 0
 """
+        postrm = """#!/bin/bash
+if [[ $1 == "remove" || $1 == "purge" ]]; then
+    declare -a cydia
+    cydia=($CYDIA)
+    if [[ ${CYDIA+@} ]]; then
+        eval "echo 'finish:restart' >&${cydia[0]}"
+    fi
+fi
+exit 0
+"""
         write_remote_text(sftp, f"{st}/DEBIAN/postinst", postinst)
         write_remote_text(sftp, f"{st}/DEBIAN/prerm", prerm)
-        sign_remote_files(s_ssh, [f"{st}/Library/MobileSubstrate/DynamicLibraries/YTVoiceFix.dylib", f"{st}/usr/libexec/ytvoicefix-setup"], [f"{st}/Library/MobileSubstrate/DynamicLibraries/YTVoiceFix.plist"])
+        write_remote_text(sftp, f"{st}/DEBIAN/postrm", postrm)
+        sign_remote_files(s_ssh, [
+            f"{st}/Library/MobileSubstrate/DynamicLibraries/YTVoiceFix.dylib",
+            f"{st}/Library/MobileSubstrate/DynamicLibraries/YTSpringBoardMedia.dylib",
+            f"{st}/usr/libexec/ytvoicefix-setup",
+        ], [
+            f"{st}/Library/MobileSubstrate/DynamicLibraries/YTVoiceFix.plist",
+            f"{st}/Library/MobileSubstrate/DynamicLibraries/YTSpringBoardMedia.plist",
+        ])
 
     m1 = PACKAGES_META[0]
     deb1, c1 = build_deb_on_ipad(ssh, m1["id"], m1["version"], {
