@@ -61,12 +61,12 @@ PACKAGES_META = [
     {
         "id": "com.luongvu92.ytvoicefix",
         "name": "YouTube Legacy All-in-One Fix",
-        "version": "1.0.4",
+        "version": "1.0.5",
         "section": "Tweaks",
         "depends": "mobilesubstrate, firmware (>= 9.0)",
         "short_desc": "Vá tìm kiếm giọng nói, cứu video lỗi luồng phát, lọc feed & thêm nút Fullscreen hiện đại cho YouTube v2.0.0.",
         "highlights": [
-            "Sửa tìm kiếm giọng nói Google Speech v2 (khởi động mic tức thì, không mất âm đầu, cắt cuối câu tự nhiên, hỗ trợ tiếng Việt & ngôn ngữ máy).",
+            "Sửa tìm kiếm giọng nói Google Speech v2 (khởi động mic tức thì, phát lại tiếng 'tích' speak_now khi bấm micro, không mất âm đầu, cắt cuối câu tự nhiên, hỗ trợ tiếng Việt & ngôn ngữ máy).",
             "Cứu các video báo 'Video đã bị xóa' / 'Không có luồng phát' bằng visitorData động + đa client (ANDROID/ANDROID_VR/IOS) + bộ ghép AdaptiveHLS cục bộ + hỗ trợ phiên đăng nhập YouTube + giảm spam rate-limit và hiển thị đúng lý do khi YouTube yêu cầu xác minh robot.",
             "Lọc item lỗi/đã xóa trên bảng tin, giữ nút phân trang, gỡ mục 'Trực tiếp' bị lỗi, vá crash openURL:nil.",
             "Thêm nút điều khiển Fullscreen hiện đại: -10s / Phát-Tạm dừng / +10s, chỉnh tốc độ 0.75x–2x, và nút Khóa màn hình chống chạm nhầm.",

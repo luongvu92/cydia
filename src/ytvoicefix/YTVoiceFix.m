@@ -101,11 +101,18 @@ static NSData *YTVCleanAndTrimPCM(NSData *pcmData, NSTimeInterval firstSpeech, N
     NSUInteger startSample = 0;
     NSUInteger endSample = totalSamples;
     if (hasSpeech && firstSpeech >= 0.0 && lastSpeech >= firstSpeech) {
-        // Preserve generous pre-roll (from 0.0s if speech started early) and 0.40s trailing margin
-        double sSec = (firstSpeech <= 0.65) ? 0.0 : (firstSpeech - 0.40);
-        if (sSec < 0.0) sSec = 0.0;
-        double eSec = lastSpeech + 0.40;
+        // Preserve immediate voice onset while trimming out the ~0.22s speak_now speaker chime.
+        double sSec;
+        if (firstSpeech <= 0.45) {
+            sSec = 0.16;
+        } else if (firstSpeech <= 0.65) {
+            sSec = 0.24;
+        } else {
+            sSec = fmax(0.24, firstSpeech - 0.40);
+        }
         double maxSec = (double)totalSamples / 16000.0;
+        if (sSec > maxSec - 0.2) sSec = 0.0;
+        double eSec = lastSpeech + 0.40;
         if (eSec > maxSec) eSec = maxSec;
         NSUInteger candStart = (NSUInteger)(sSec * 16000.0);
         NSUInteger candEnd = (NSUInteger)(eSec * 16000.0);
@@ -220,18 +227,23 @@ static const char *YTVVadProcessSamples(YTVVadState *st, const int16_t *samples,
     if (outHpDb) *outHpDb = hpRmsDb;
     if (outPkDb) *outPkDb = hpPeakDb;
 
-    if (!st->hasInitFloor) {
-        st->hasInitFloor = YES;
-        float seed = hpRmsDb;
-        if (seed < -64.0f) seed = -64.0f;
-        if (seed > -28.0f) seed = -28.0f;
-        st->noiseFloorDb = seed;
-    }
-
     float norm = (hpRmsDb + 54.0f) / 42.0f;
     if (norm < 0.02f) norm = 0.02f;
     if (norm > 1.0f) norm = 1.0f;
     if (outNormLevel) *outNormLevel = norm;
+
+    // Ignore the ~0.22s speaker chime ("tích") right after mic tap so it cannot inflate noise floor or trigger VAD early.
+    if (!st->hasHeardSpeech && frameStartSec < 0.28) {
+        return NULL;
+    }
+
+    if (!st->hasInitFloor) {
+        st->hasInitFloor = YES;
+        float seed = hpRmsDb;
+        if (seed < -64.0f) seed = -64.0f;
+        if (seed > -38.0f) seed = -38.0f;
+        st->noiseFloorDb = seed;
+    }
 
     float onsetThresh = fmaxf(-50.0f, st->noiseFloorDb + 6.5f);
     float strongThresh = fmaxf(-42.0f, st->noiseFloorDb + 9.0f);
@@ -344,23 +356,31 @@ static const char *YTVVadProcessSamples(YTVVadState *st, const int16_t *samples,
 - (void)stopCaptureAndRecognize;
 @end
 
-static void YTVWarmAudioSessionForRecord(void) {
+static void YTVWarmAudioSessionForRecord(BOOL forceActive) {
     AVAudioSession *audioSession = [AVAudioSession sharedInstance];
-    NSError *sessErr = nil;
-    [audioSession setCategory:AVAudioSessionCategoryPlayAndRecord
-                  withOptions:(AVAudioSessionCategoryOptionDefaultToSpeaker | AVAudioSessionCategoryOptionAllowBluetooth)
-                        error:&sessErr];
-    if (sessErr) {
-        YTVLog(@"AVAudioSession setCategory error: %@", sessErr);
+    AVAudioSessionCategoryOptions wantOpts = (AVAudioSessionCategoryOptionDefaultToSpeaker | AVAudioSessionCategoryOptionAllowBluetooth);
+    BOOL needCat = ![audioSession.category isEqualToString:AVAudioSessionCategoryPlayAndRecord] || ((audioSession.categoryOptions & wantOpts) != wantOpts);
+    if (needCat) {
+        NSError *sessErr = nil;
+        [audioSession setCategory:AVAudioSessionCategoryPlayAndRecord
+                      withOptions:wantOpts
+                            error:&sessErr];
+        if (sessErr) {
+            YTVLog(@"AVAudioSession setCategory error: %@", sessErr);
+        }
     }
-    NSError *modeErr = nil;
-    if (![audioSession setMode:AVAudioSessionModeDefault error:&modeErr] && modeErr) {
-        YTVLog(@"AVAudioSession setMode Default error: %@", modeErr);
+    if (![audioSession.mode isEqualToString:AVAudioSessionModeDefault]) {
+        NSError *modeErr = nil;
+        if (![audioSession setMode:AVAudioSessionModeDefault error:&modeErr] && modeErr) {
+            YTVLog(@"AVAudioSession setMode Default error: %@", modeErr);
+        }
     }
-    sessErr = nil;
-    [audioSession setActive:YES error:&sessErr];
-    if (sessErr) {
-        YTVLog(@"AVAudioSession setActive error: %@", sessErr);
+    if (forceActive || needCat) {
+        NSError *actErr = nil;
+        [audioSession setActive:YES error:&actErr];
+        if (actErr) {
+            YTVLog(@"AVAudioSession setActive error: %@", actErr);
+        }
     }
 }
 
@@ -559,7 +579,7 @@ static void YTVAudioQueueCallback(void *inUserData, AudioQueueRef inAQ, AudioQue
         self.vadState = vst;
         self.languageCode = [self resolveLanguageFromDelegate:delegate];
 
-        YTVWarmAudioSessionForRecord();
+        YTVWarmAudioSessionForRecord(NO);
 
         AudioStreamBasicDescription fmt = {0};
         fmt.mSampleRate = 16000.0;
@@ -1038,13 +1058,13 @@ static BOOL hook_fastEnoughForWaveform(id self, SEL _cmd) {
 static void (*orig_gip_start)(id, SEL) = NULL;
 static void hook_gip_start(id self, SEL _cmd) {
     if (orig_gip_start) orig_gip_start(self, _cmd);
-    YTVWarmAudioSessionForRecord();
+    YTVWarmAudioSessionForRecord(YES);
     YTVLog(@"GIPSpeechController start (prewarmed audio session)");
 }
 
 static void (*orig_gip_beginRecognition)(id, SEL, id) = NULL;
 static void hook_gip_beginRecognition(id self, SEL _cmd, id req) {
-    YTVWarmAudioSessionForRecord();
+    YTVWarmAudioSessionForRecord(YES);
     YTVLog(@"GIPSpeechController beginRecognition:%@", req);
     if (orig_gip_beginRecognition) orig_gip_beginRecognition(self, _cmd, req);
 }
@@ -1064,7 +1084,10 @@ static void hook_gip_reallyBeginRecognition(id self, SEL _cmd, unsigned long lon
 
 static void (*orig_gip_playSound)(id, SEL, NSString *) = NULL;
 static void hook_gip_playSound(id self, SEL _cmd, NSString *soundName) {
-    YTVLog(@"GIPSpeechController playSound:%@", soundName);
+    AVAudioSession *sess = [AVAudioSession sharedInstance];
+    YTVLog(@"GIPSpeechController playSound:%@ (cat=%@ opts=0x%lx vol=%.2f)",
+           soundName, sess.category, (unsigned long)sess.categoryOptions, sess.outputVolume);
+    if (orig_gip_playSound) orig_gip_playSound(self, _cmd, soundName);
     if ([soundName isEqualToString:@"speak_now"]) {
         // beginRecognition passes req == nil, so trigger reallyBeginRecognition whenever recognizer is idle
         id sr = [self respondsToSelector:@selector(speechRecognizer)]
@@ -1075,9 +1098,14 @@ static void hook_gip_playSound(id self, SEL _cmd, NSString *soundName) {
             YTVLog(@"Instant capture trigger for speak_now (sr=%p)", sr);
             ((void (*)(id, SEL, unsigned long long))objc_msgSend)(self, @selector(reallyBeginRecognition:), 0ULL);
         }
-        return;
     }
-    if (orig_gip_playSound) orig_gip_playSound(self, _cmd, soundName);
+}
+
+static void (*orig_gip_playbackComplete)(id, SEL, id) = NULL;
+static void hook_gip_playbackComplete(id self, SEL _cmd, id notif) {
+    YTVLog(@"GIPSpeechController audioPlaybackDidComplete:%@",
+           [notif respondsToSelector:@selector(userInfo)] ? [notif userInfo] : notif);
+    if (orig_gip_playbackComplete) orig_gip_playbackComplete(self, _cmd, notif);
 }
 
 static void (*orig_gip_showError)(id, SEL, id) = NULL;
@@ -1125,6 +1153,7 @@ static void YTVoiceFixInit(void) {
             MSHookMessageEx(gipSpeech, @selector(beginRecognition:), (IMP)hook_gip_beginRecognition, (IMP *)&orig_gip_beginRecognition);
             MSHookMessageEx(gipSpeech, @selector(reallyBeginRecognition:), (IMP)hook_gip_reallyBeginRecognition, (IMP *)&orig_gip_reallyBeginRecognition);
             MSHookMessageEx(gipSpeech, @selector(playSound:), (IMP)hook_gip_playSound, (IMP *)&orig_gip_playSound);
+            MSHookMessageEx(gipSpeech, @selector(audioPlaybackDidComplete:), (IMP)hook_gip_playbackComplete, (IMP *)&orig_gip_playbackComplete);
             MSHookMessageEx(gipSpeech, @selector(showError:), (IMP)hook_gip_showError, (IMP *)&orig_gip_showError);
         }
     }
