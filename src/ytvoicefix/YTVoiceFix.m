@@ -720,9 +720,9 @@ static BOOL hook_fastEnoughForWaveform(id self, SEL _cmd) {
 
 static void (*orig_gip_start)(id, SEL) = NULL;
 static void hook_gip_start(id self, SEL _cmd) {
+    if (orig_gip_start) orig_gip_start(self, _cmd);
     YTVWarmAudioSessionForRecord();
     YTVLog(@"GIPSpeechController start (prewarmed audio session)");
-    if (orig_gip_start) orig_gip_start(self, _cmd);
 }
 
 static void (*orig_gip_beginRecognition)(id, SEL, id) = NULL;
@@ -734,7 +734,9 @@ static void hook_gip_beginRecognition(id self, SEL _cmd, id req) {
 
 static void (*orig_gip_reallyBeginRecognition)(id, SEL, unsigned long long) = NULL;
 static void hook_gip_reallyBeginRecognition(id self, SEL _cmd, unsigned long long ts) {
-    id sr = [self respondsToSelector:@selector(speechRecognizer)] ? [self performSelector:@selector(speechRecognizer)] : nil;
+    id sr = [self respondsToSelector:@selector(speechRecognizer)]
+        ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(speechRecognizer))
+        : YTVGetIvarId(self, "speechRecognizer_");
     if (sr && [sr respondsToSelector:@selector(isIdle)] && !((BOOL (*)(id, SEL))objc_msgSend)(sr, @selector(isIdle))) {
         YTVLog(@"GIPSpeechController reallyBeginRecognition:%llu skipped (already active)", ts);
         return;
@@ -747,19 +749,15 @@ static void (*orig_gip_playSound)(id, SEL, NSString *) = NULL;
 static void hook_gip_playSound(id self, SEL _cmd, NSString *soundName) {
     YTVLog(@"GIPSpeechController playSound:%@", soundName);
     if ([soundName isEqualToString:@"speak_now"]) {
-        // Skip blocking speaker chime and start capture immediately on next runloop tick
-        __weak id weakSelf = self;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            id strongSelf = weakSelf;
-            if (!strongSelf) return;
-            id sr = [strongSelf performSelector:@selector(speechRecognizer)];
-            id req = [strongSelf performSelector:@selector(currentRequest)];
-            BOOL idle = sr ? ((BOOL (*)(id, SEL))objc_msgSend)(sr, @selector(isIdle)) : NO;
-            if (sr && idle && req) {
-                YTVLog(@"Instant capture trigger for speak_now");
-                ((void (*)(id, SEL, unsigned long long))objc_msgSend)(strongSelf, @selector(reallyBeginRecognition:), 0ULL);
-            }
-        });
+        // beginRecognition passes req == nil, so trigger reallyBeginRecognition whenever recognizer is idle
+        id sr = [self respondsToSelector:@selector(speechRecognizer)]
+            ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(speechRecognizer))
+            : YTVGetIvarId(self, "speechRecognizer_");
+        BOOL idle = sr ? ((BOOL (*)(id, SEL))objc_msgSend)(sr, @selector(isIdle)) : YES;
+        if (idle) {
+            YTVLog(@"Instant capture trigger for speak_now (sr=%p)", sr);
+            ((void (*)(id, SEL, unsigned long long))objc_msgSend)(self, @selector(reallyBeginRecognition:), 0ULL);
+        }
         return;
     }
     if (orig_gip_playSound) orig_gip_playSound(self, _cmd, soundName);

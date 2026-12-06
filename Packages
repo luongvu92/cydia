@@ -1,6 +1,6 @@
 Package: com.luongvu92.ytvoicefix
 Name: YouTube Legacy All-in-One Fix
-Version: 1.0.0
+Version: 1.0.1
 Architecture: iphoneos-arm
 Section: Tweaks
 Priority: optional
@@ -17,11 +17,11 @@ Description: Vá tìm kiếm giọng nói, cứu video lỗi luồng phát, lọ
  - Lọc item lỗi/đã xóa trên bảng tin, giữ nút phân trang, gỡ mục 'Trực tiếp' bị lỗi, vá crash openURL:nil.
  - Thêm nút điều khiển Fullscreen hiện đại: -10s / Phát-Tạm dừng / +10s, chỉnh tốc độ 0.75x–2x, và nút Khóa màn hình chống chạm nhầm.
  - Tự động thêm NSMicrophoneUsageDescription vào Info.plist và bộ chuỗi thoại tiếng Việt khi cài đặt.
-Filename: debs/com.luongvu92.ytvoicefix_1.0.0_iphoneos-arm.deb
-Size: 113796
-MD5sum: 48d4d67e529aea724151452278076bf3
-SHA1: acf2e698cc059b020b399ba39882f7e8830a1c2e
-SHA256: 06b562e580a34608bedcbccb786c687f4a27d573a682b4f28e6ebaeac3a7156b
+Filename: debs/com.luongvu92.ytvoicefix_1.0.1_iphoneos-arm.deb
+Size: 113648
+MD5sum: 97b417204edcda61def5d4f4f61815ca
+SHA1: 6e12d59533f4aaf37fed461254972e0b892c1b7a
+SHA256: 411108e975c6837500e8dd6acc812fcac94b49e25b604f9b70958c351f115aae
 
 Package: com.luongvu92.youtubevi
 Name: YouTube Legacy Tiếng Việt
@@ -41,10 +41,10 @@ Description: Việt hóa hơn 420 chuỗi giao diện cho YouTube v2.0.0 và twe
  - Cài đặt bộ ngôn ngữ tiếng Việt cho TubeReplacer và giao diện TubeReplacerPrefs trong Cài đặt.
  - Tự động sao lưu file gốc (.ytvi_bak) và khôi phục sạch sẽ nếu gỡ cài đặt.
 Filename: debs/com.luongvu92.youtubevi_1.0.0_iphoneos-arm.deb
-Size: 26258
-MD5sum: c1eed9ab1377fa03e28e27339b8f86d3
-SHA1: 7bfa56a57b95784b45a44d24ca4984c0f5e51a09
-SHA256: 65ef4ed10b27d59005576b9526fbeaf866f8bc68f049d328fb3144626e1daba7
+Size: 26262
+MD5sum: c285a290ec117c77b45e3e8b6d4a08cd
+SHA1: 2c756b601e8d60b1e9cf7cef19789c3fcc7349bf
+SHA256: 513ddbfd3689d709c364818320a7d6bce7bbacc770fc20fa5a8d6c1992463d5b
 
 Package: com.luongvu92.ytkaraoke
 Name: YouTube Karaoke Bolero Preset
@@ -64,10 +64,10 @@ Description: Cấu hình sẵn các danh mục Karaoke Bolero đa kênh (Song ca
  - Đổi nhãn menu sang 'Karaoke Bolero' & thanh tìm kiếm thành 'Tìm bài hát Karaoke...'.
  - Tự động sao lưu cấu hình TubeReplacer cũ và khôi phục lại nếu gỡ gói này.
 Filename: debs/com.luongvu92.ytkaraoke_1.0.0_iphoneos-arm.deb
-Size: 11646
-MD5sum: d274782761e529438214481b634fab04
-SHA1: 8aeffa64c47afca65da03cc72b620feca426338e
-SHA256: 87835013196fb31728b4b6da3c00b65a64e30a939f625d383571bf799a9c7ce3
+Size: 11644
+MD5sum: 3996e6256407eeae84bc147b3b4d99ea
+SHA1: 34f16c88715de53d3f797ce3308be6fc96024b53
+SHA256: d8af5b64e1d1b34058b25b23647e4c463f399af8822d916b5fb846a646d2034c
 
 Package: com.luongvu92.bottomswipehome
 Name: BottomSwipeHome
@@ -87,10 +87,10 @@ Description: Vuốt từ cạnh dưới lên để mở khóa màn hình khóa v
  - Trong ứng dụng / đa nhiệm: vuốt lên ở vùng 78% trái + giữa để thoát về Home ngay lập tức (tắt grabber ở lần vuốt đầu).
  - Giữ nguyên góc dưới bên phải (22%) để vuốt mở Trung tâm kiểm soát (Control Center) bình thường.
 Filename: debs/com.luongvu92.bottomswipehome_1.0.0_iphoneos-arm.deb
-Size: 11774
-MD5sum: cf458ae985ffe10d585ba30c3dd52741
-SHA1: d2e410892597289ceb90bb416a772d74e9936beb
-SHA256: 2a50dcc9bfcd53f57f8a1165997f4444883fbaea0821f669e86d5eef922b9ca3
+Size: 11772
+MD5sum: c91b5db3d7746e088b882c3f9a1a5d15
+SHA1: 758dcf7ea946f8fbf96b8a3e8004642a51223289
+SHA256: 7beb38db601ff9649463f91056839cd9e4950fc8a39a49f06a3df2ba3d00abad
 
 Package: com.luongvu92.touchdeadzone
 Name: TouchDeadZone
@@ -110,7 +110,7 @@ Description: Chặn cảm ứng ma / liệt tại các vùng vỡ kính ở tầ
  - Mặc định khi cài mới đặt Enabled = false để an toàn tuyệt đối trên máy bình thường; không ghi đè cấu hình có sẵn khi nâng cấp.
  - Hỗ trợ file tắt khẩn cấp /var/mobile/touchdeadzone_disable và log kiểm tra tọa độ /tmp/tdz_debug.log.
 Filename: debs/com.luongvu92.touchdeadzone_1.0.0_iphoneos-arm.deb
-Size: 13542
-MD5sum: 1a21c646b177f60a44d9b2c6b197aa57
-SHA1: 0744f50455a862a7a483b9b1428c4192738dffdb
-SHA256: 591248b4bfba46fd28baec413088509cfeacb525287aa9e11fa95bffc49792c1
+Size: 13540
+MD5sum: daeee3e232d20e044d81c4db636891f3
+SHA1: d49a9a8aaa2e9c009c7768e9318f61a5df354f46
+SHA256: e189873ed955b988a5359d2e674fe4080ebf5f655dd5314597fb3a00791b3499

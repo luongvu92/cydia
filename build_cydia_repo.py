@@ -61,7 +61,7 @@ PACKAGES_META = [
     {
         "id": "com.luongvu92.ytvoicefix",
         "name": "YouTube Legacy All-in-One Fix",
-        "version": "1.0.0",
+        "version": "1.0.1",
         "section": "Tweaks",
         "depends": "mobilesubstrate, firmware (>= 9.0)",
         "short_desc": "Vá tìm kiếm giọng nói, cứu video lỗi luồng phát, lọc feed & thêm nút Fullscreen hiện đại cho YouTube v2.0.0.",
