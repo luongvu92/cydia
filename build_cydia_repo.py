@@ -61,7 +61,7 @@ PACKAGES_META = [
     {
         "id": "com.luongvu92.ytvoicefix",
         "name": "YouTube Legacy All-in-One Fix",
-        "version": "1.0.1",
+        "version": "1.0.2",
         "section": "Tweaks",
         "depends": "mobilesubstrate, firmware (>= 9.0)",
         "short_desc": "Vá tìm kiếm giọng nói, cứu video lỗi luồng phát, lọc feed & thêm nút Fullscreen hiện đại cho YouTube v2.0.0.",
@@ -105,14 +105,14 @@ PACKAGES_META = [
     {
         "id": "com.luongvu92.bottomswipehome",
         "name": "BottomSwipeHome",
-        "version": "1.0.0",
+        "version": "1.0.1",
         "section": "Tweaks",
         "depends": "mobilesubstrate, firmware (>= 10.0), firmware (<< 11.0)",
         "short_desc": "Vuốt từ cạnh dưới lên để mở khóa màn hình khóa và thoát ứng dụng về Home trên iOS 10.",
         "highlights": [
-            "Vuốt từ mép dưới lên ở vùng trái + giữa (78% bề ngang) để mở khóa ở Màn hình khóa (hoạt động cả khi tắt Control Center màn khóa).",
-            "Trong ứng dụng / đa nhiệm: vuốt lên ở vùng 78% trái + giữa để thoát về Home ngay lập tức (tắt grabber ở lần vuốt đầu).",
-            "Giữ nguyên góc dưới bên phải (22%) để vuốt mở Trung tâm kiểm soát (Control Center) bình thường.",
+            "Vuốt từ mép dưới lên (toàn bộ 100% cạnh dưới) ở Màn hình khóa để mở khóa bằng SBLockScreenUnlockRequest.",
+            "Trong ứng dụng / đa nhiệm: vuốt từ mép dưới lên để thoát về Home ngay lập tức, tắt grabber và xử lý mọi ứng dụng kể cả toàn màn hình.",
+            "Tắt hoàn toàn cử chỉ mở Trung tâm kiểm soát (Control Center) để tránh xung đột với thao tác vuốt về Home.",
         ],
         "compat": "iOS 10.0 – 10.3.x (armv7 & arm64).",
     },

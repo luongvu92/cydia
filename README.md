@@ -7,7 +7,7 @@ Kho lưu trữ Cydia/APT mã nguồn mở dành cho các thiết bị jailbreak 
 
 ## Danh sách tweak & bản vá
 
-### YouTube Legacy All-in-One Fix (`com.luongvu92.ytvoicefix` v1.0.1)
+### YouTube Legacy All-in-One Fix (`com.luongvu92.ytvoicefix` v1.0.2)
 Vá tìm kiếm giọng nói, cứu video lỗi luồng phát, lọc feed & thêm nút Fullscreen hiện đại cho YouTube v2.0.0.
 
 - Sửa tìm kiếm giọng nói Google Speech v2 (khởi động mic tức thì, không mất âm đầu, cắt cuối câu tự nhiên, hỗ trợ tiếng Việt & ngôn ngữ máy).
@@ -36,12 +36,12 @@ Cấu hình sẵn các danh mục Karaoke Bolero đa kênh (Song ca, Tone Nữ, 
 
 - **Tương thích:** iOS 8.0 – 10.3.x, cần cài sẵn YouTube v2.0.0 + TubeReplacer.
 
-### BottomSwipeHome (`com.luongvu92.bottomswipehome` v1.0.0)
+### BottomSwipeHome (`com.luongvu92.bottomswipehome` v1.0.1)
 Vuốt từ cạnh dưới lên để mở khóa màn hình khóa và thoát ứng dụng về Home trên iOS 10.
 
-- Vuốt từ mép dưới lên ở vùng trái + giữa (78% bề ngang) để mở khóa ở Màn hình khóa (hoạt động cả khi tắt Control Center màn khóa).
-- Trong ứng dụng / đa nhiệm: vuốt lên ở vùng 78% trái + giữa để thoát về Home ngay lập tức (tắt grabber ở lần vuốt đầu).
-- Giữ nguyên góc dưới bên phải (22%) để vuốt mở Trung tâm kiểm soát (Control Center) bình thường.
+- Vuốt từ mép dưới lên (toàn bộ 100% cạnh dưới) ở Màn hình khóa để mở khóa bằng SBLockScreenUnlockRequest.
+- Trong ứng dụng / đa nhiệm: vuốt từ mép dưới lên để thoát về Home ngay lập tức, tắt grabber và xử lý mọi ứng dụng kể cả toàn màn hình.
+- Tắt hoàn toàn cử chỉ mở Trung tâm kiểm soát (Control Center) để tránh xung đột với thao tác vuốt về Home.
 
 - **Tương thích:** iOS 10.0 – 10.3.x (armv7 & arm64).
 

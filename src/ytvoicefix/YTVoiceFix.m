@@ -1803,7 +1803,7 @@ static NSIndexPath *hook_ipForFeedEntryIndex(id self, SEL _cmd, NSInteger idx) {
 - (BOOL)isVideoFinished;
 - (void)resetAutoHideTimer;
 - (void)setMediaTime:(double)time;
-- (void)play;
+- (void)setAutoHideViewAlpha:(CGFloat)alpha;
 - (double)totalMediaTime;
 - (BOOL)isLive;
 @end
@@ -1931,8 +1931,37 @@ static UIImage *YTVDrawPadlockIcon(BOOL unlocked, CGSize sz) {
     return [img imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
 }
 
+@interface YTVHitThroughContainerView : UIView
+@end
+
+@implementation YTVHitThroughContainerView
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || !self.userInteractionEnabled || self.alpha < 0.05f) {
+        return nil;
+    }
+    for (UIView *sub in [self.subviews reverseObjectEnumerator]) {
+        if (sub.hidden || !sub.userInteractionEnabled || sub.alpha < 0.05f) {
+            continue;
+        }
+        CGPoint p = [sub convertPoint:point fromView:self];
+        if (CGRectContainsPoint(CGRectInset(sub.bounds, -6.0f, -6.0f), p)) {
+            UIView *hit = [sub hitTest:p withEvent:event];
+            return hit ? hit : sub;
+        }
+    }
+    return nil;
+}
+
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    return ([self hitTest:point withEvent:event] != nil);
+}
+
+@end
+
 @interface YTVFullscreenControlsHolder : NSObject
 @property (nonatomic, weak) UIView *overlayView;
+@property (nonatomic, strong) YTVHitThroughContainerView *fsContainerView;
 @property (nonatomic, strong) UIButton *rewindBtn;
 @property (nonatomic, strong) UIButton *centerPlayBtn;
 @property (nonatomic, strong) UIButton *forwardBtn;
@@ -1958,14 +1987,52 @@ static NSString *YTVFormatSpeedTitle(float rate) {
 - (id)overlayController {
     UIView *ov = self.overlayView;
     if (!ov) return nil;
-    return [ov respondsToSelector:@selector(delegate)] ? [ov delegate] : YTVGetIvarId(ov, "_delegate");
+    Class ovcCls = objc_getClass("YTVideoPlayerOverlayViewController");
+    if (!ovcCls) ovcCls = objc_getClass("YTPlayerOverlayViewController");
+    UIResponder *r = [ov nextResponder];
+    while (r) {
+        if (ovcCls && [r isKindOfClass:ovcCls]) return r;
+        if ([r respondsToSelector:@selector(resetAutoHideTimer)]) return r;
+        r = [r nextResponder];
+    }
+    id del = [ov respondsToSelector:@selector(delegate)] ? [ov delegate] : YTVGetIvarId(ov, "_delegate");
+    if (del && [del respondsToSelector:@selector(resetAutoHideTimer)]) return del;
+    return nil;
 }
 
 - (id)playerViewController {
+    UIView *ov = self.overlayView;
+    if (!ov) return nil;
+    id del = [ov respondsToSelector:@selector(delegate)] ? [ov delegate] : YTVGetIvarId(ov, "_delegate");
+    if (del && ([del respondsToSelector:@selector(didPressPlay)] || [del respondsToSelector:@selector(didSeekToTime:)])) {
+        return del;
+    }
+    UIView *playerBar = (UIView *)YTVGetIvarId(ov, "_playerBarView");
+    if (playerBar) {
+        id barDel = [playerBar respondsToSelector:@selector(delegate)] ? [playerBar delegate] : YTVGetIvarId(playerBar, "_delegate");
+        if (barDel && ([barDel respondsToSelector:@selector(didPressPlay)] || [barDel respondsToSelector:@selector(didSeekToTime:)])) {
+            return barDel;
+        }
+    }
     id ovc = [self overlayController];
-    if (!ovc) return nil;
-    if ([ovc respondsToSelector:@selector(videoPlayerOverlayViewControllerDelegate)]) {
-        return [ovc videoPlayerOverlayViewControllerDelegate];
+    if (ovc) {
+        if ([ovc respondsToSelector:@selector(videoPlayerOverlayViewControllerDelegate)]) {
+            id vdel = [ovc videoPlayerOverlayViewControllerDelegate];
+            if (vdel && ([vdel respondsToSelector:@selector(didPressPlay)] || [vdel respondsToSelector:@selector(didSeekToTime:)])) {
+                return vdel;
+            }
+        }
+        id odel = YTVGetIvarId(ovc, "_delegate");
+        if (odel && ([odel respondsToSelector:@selector(didPressPlay)] || [odel respondsToSelector:@selector(didSeekToTime:)])) {
+            return odel;
+        }
+    }
+    Class pvcCls = objc_getClass("YTPlayerViewController");
+    UIResponder *r = [ov nextResponder];
+    while (r) {
+        if (pvcCls && [r isKindOfClass:pvcCls]) return r;
+        if ([r respondsToSelector:@selector(didPressPlay)] || [r respondsToSelector:@selector(didSeekToTime:)]) return r;
+        r = [r nextResponder];
     }
     return nil;
 }
@@ -1978,7 +2045,12 @@ static NSString *YTVFormatSpeedTitle(float rate) {
 }
 
 - (void)ensureViewsCreated {
-    if (self.rewindBtn) return;
+    if (self.fsContainerView) return;
+
+    self.fsContainerView = [[YTVHitThroughContainerView alloc] initWithFrame:CGRectZero];
+    self.fsContainerView.backgroundColor = [UIColor clearColor];
+    self.fsContainerView.userInteractionEnabled = YES;
+    self.fsContainerView.hidden = YES;
 
     self.rewindBtn = [UIButton buttonWithType:UIButtonTypeCustom];
     self.rewindBtn.tag = 9101;
@@ -2071,18 +2143,31 @@ static NSString *YTVFormatSpeedTitle(float rate) {
 
 - (void)seekByDelta:(double)delta {
     id pvc = [self playerViewController];
-    if (!pvc) return;
+    if (!pvc) {
+        YTVLog(@"FS seekByDelta=%.1f aborted: playerViewController is nil", delta);
+        return;
+    }
     id ml = YTVGetIvarId(pvc, "_player");
     if (ml && [ml respondsToSelector:@selector(isLive)] && [ml isLive]) return;
 
     double cur = [pvc respondsToSelector:@selector(currentVideoMediaTime)] ? [pvc currentVideoMediaTime] : 0.0;
+    if (cur <= 0.001 && ml && [ml respondsToSelector:@selector(currentMediaTime)]) {
+        double mlCur = ((double (*)(id, SEL))objc_msgSend)(ml, @selector(currentMediaTime));
+        if (mlCur > cur) cur = mlCur;
+    }
     double dur = (ml && [ml respondsToSelector:@selector(totalMediaTime)]) ? [ml totalMediaTime] : 0.0;
     double target = cur + delta;
     if (target < 0.0) target = 0.0;
     if (dur > 1.0 && target > dur - 0.5) target = dur - 0.5;
 
+    YTVLog(@"FS seek delta=%.0f cur=%.2f target=%.2f dur=%.2f (pvc=%@)",
+           delta, cur, target, dur, NSStringFromClass([pvc class]));
     if ([pvc respondsToSelector:@selector(didStartScrubbing)]) [pvc didStartScrubbing];
-    if ([pvc respondsToSelector:@selector(didSeekToTime:)]) [pvc didSeekToTime:target];
+    if ([pvc respondsToSelector:@selector(didSeekToTime:)]) {
+        [pvc didSeekToTime:target];
+    } else if (ml && [ml respondsToSelector:@selector(seekToTime:)]) {
+        ((void (*)(id, SEL, double))objc_msgSend)(ml, @selector(seekToTime:), target);
+    }
     if ([pvc respondsToSelector:@selector(didEndScrubbing)]) [pvc didEndScrubbing];
 
     UIView *ov = self.overlayView;
@@ -2097,19 +2182,32 @@ static NSString *YTVFormatSpeedTitle(float rate) {
 
 - (void)onCenterPlayTap {
     id pvc = [self playerViewController];
-    if (!pvc) return;
+    if (!pvc) {
+        YTVLog(@"FS onCenterPlayTap aborted: playerViewController is nil");
+        return;
+    }
     id ml = YTVGetIvarId(pvc, "_player");
     AVPlayer *avp = (AVPlayer *)YTVGetIvarId(ml, "_player");
 
-    BOOL playing = ([avp isKindOfClass:[AVPlayer class]] && avp.rate > 0.0f);
-    if (playing) {
-        if ([pvc respondsToSelector:@selector(didPressPause)]) [pvc didPressPause];
-        [self setPlayMode:0 updateImage:YES];
-    } else if ([pvc respondsToSelector:@selector(isVideoFinished)] && [pvc isVideoFinished]) {
+    BOOL finished = ([pvc respondsToSelector:@selector(isVideoFinished)] && [pvc isVideoFinished]);
+    BOOL playing = ([avp isKindOfClass:[AVPlayer class]] && avp.rate > 0.01f);
+    if (!playing && !finished && self.playMode == 1 && !avp) {
+        playing = YES;
+    }
+    YTVLog(@"FS playTap playing=%d finished=%d mode=%ld pvc=%@",
+           playing, finished, (long)self.playMode, NSStringFromClass([pvc class]));
+
+    if (finished) {
         if ([pvc respondsToSelector:@selector(didPressReplay)]) [pvc didPressReplay];
+        else if ([pvc respondsToSelector:@selector(didPressPlay)]) [pvc didPressPlay];
         [self setPlayMode:1 updateImage:YES];
+    } else if (playing) {
+        if ([pvc respondsToSelector:@selector(didPressPause)]) [pvc didPressPause];
+        else if (ml && [ml respondsToSelector:@selector(pause)]) ((void (*)(id, SEL))objc_msgSend)(ml, @selector(pause));
+        [self setPlayMode:0 updateImage:YES];
     } else {
         if ([pvc respondsToSelector:@selector(didPressPlay)]) [pvc didPressPlay];
+        else if (ml && [ml respondsToSelector:@selector(play)]) ((void (*)(id, SEL))objc_msgSend)(ml, @selector(play));
         [self setPlayMode:1 updateImage:YES];
     }
     [self touchAutoHideReset];
@@ -2153,6 +2251,9 @@ static NSString *YTVFormatSpeedTitle(float rate) {
     UIView *hud = (ov && [ov respondsToSelector:@selector(autoHideView)]) ? [ov autoHideView] : nil;
 
     if (locked) {
+        if (self.fsContainerView) {
+            self.fsContainerView.hidden = YES;
+        }
         if (hud) {
             hud.hidden = YES;
             hud.userInteractionEnabled = NO;
@@ -2167,6 +2268,11 @@ static NSString *YTVFormatSpeedTitle(float rate) {
         if (hud) {
             hud.hidden = NO;
             hud.userInteractionEnabled = YES;
+        }
+        if (self.fsContainerView) {
+            self.fsContainerView.hidden = NO;
+            self.fsContainerView.alpha = hud ? hud.alpha : 1.0f;
+            [ov bringSubviewToFront:self.fsContainerView];
         }
     }
 }
@@ -2188,27 +2294,31 @@ static NSString *YTVFormatSpeedTitle(float rate) {
     BOOL isFullscreen = (layout == 2 && b.size.width >= 480.0f && b.size.height >= 280.0f);
 
     if (!isFullscreen) {
-        self.rewindBtn.hidden = YES;
-        self.centerPlayBtn.hidden = YES;
-        self.forwardBtn.hidden = YES;
-        self.speedBtn.hidden = YES;
-        self.lockBtn.hidden = YES;
         if (self.screenLocked) {
             [self applyScreenLocked:NO];
         } else {
             self.lockShieldView.hidden = YES;
         }
+        self.fsContainerView.hidden = YES;
+        self.unlockPillBtn.alpha = 0.0f;
         return;
     }
 
     UIView *hud = [ov respondsToSelector:@selector(autoHideView)] ? [ov autoHideView] : nil;
-    if (!hud) hud = ov;
+    if (self.fsContainerView.superview != ov) [ov addSubview:self.fsContainerView];
+    self.fsContainerView.frame = b;
 
     NSArray *btns = @[self.rewindBtn, self.centerPlayBtn, self.forwardBtn, self.speedBtn, self.lockBtn];
     for (UIButton *btn in btns) {
-        if (btn.superview != hud) [hud addSubview:btn];
+        if (btn.superview != self.fsContainerView) [self.fsContainerView addSubview:btn];
         btn.hidden = NO;
-        [hud bringSubviewToFront:btn];
+    }
+    if (self.screenLocked) {
+        self.fsContainerView.hidden = YES;
+    } else {
+        self.fsContainerView.hidden = hud ? hud.hidden : NO;
+        self.fsContainerView.alpha = hud ? hud.alpha : 1.0f;
+        [ov bringSubviewToFront:self.fsContainerView];
     }
     [self.speedBtn setTitle:YTVFormatSpeedTitle(gYTVPlaybackRate) forState:UIControlStateNormal];
 
@@ -2323,12 +2433,78 @@ static void hook_overlay_showReplay(id self, SEL _cmd) {
     if (h) [h setPlayMode:2 updateImage:YES];
 }
 
+static UIView *(*orig_overlay_hitTest)(id, SEL, CGPoint, UIEvent *) = NULL;
+static UIView *hook_overlay_hitTest(id self, SEL _cmd, CGPoint point, UIEvent *event) {
+    if (YTVIsRegularVideoOverlay(self)) {
+        YTVFullscreenControlsHolder *h = objc_getAssociatedObject(self, kYTVFSControlsKey);
+        if (h) {
+            if (h.screenLocked && h.lockShieldView && !h.lockShieldView.hidden) {
+                if (h.unlockPillBtn && !h.unlockPillBtn.hidden && h.unlockPillBtn.alpha > 0.05f) {
+                    CGPoint pUnlock = [h.unlockPillBtn convertPoint:point fromView:(UIView *)self];
+                    if (CGRectContainsPoint(CGRectInset(h.unlockPillBtn.bounds, -6.0f, -6.0f), pUnlock)) {
+                        return h.unlockPillBtn;
+                    }
+                }
+                return h.lockShieldView;
+            }
+            if (h.fsContainerView && !h.fsContainerView.hidden && h.fsContainerView.alpha > 0.05f) {
+                CGPoint pC = [h.fsContainerView convertPoint:point fromView:(UIView *)self];
+                UIView *hit = [h.fsContainerView hitTest:pC withEvent:event];
+                if (hit) return hit;
+            }
+        }
+    }
+    return orig_overlay_hitTest ? orig_overlay_hitTest(self, _cmd, point, event) : nil;
+}
+
+static void (*orig_overlay_setAutoHideAlpha)(id, SEL, CGFloat) = NULL;
+static void hook_overlay_setAutoHideAlpha(id self, SEL _cmd, CGFloat alpha) {
+    if (orig_overlay_setAutoHideAlpha) orig_overlay_setAutoHideAlpha(self, _cmd, alpha);
+    YTVFullscreenControlsHolder *h = objc_getAssociatedObject(self, kYTVFSControlsKey);
+    if (h && h.fsContainerView && !h.screenLocked) {
+        NSInteger layout = [self respondsToSelector:@selector(playerViewLayout)] ? [self playerViewLayout] : 0;
+        CGRect b = [(UIView *)self bounds];
+        if (layout == 2 && b.size.width >= 480.0f && b.size.height >= 280.0f) {
+            h.fsContainerView.alpha = alpha;
+            h.fsContainerView.hidden = (alpha < 0.02f);
+        }
+    }
+}
+
+static void (*orig_ovc_autoHideDidHide)(id, SEL) = NULL;
+static void hook_ovc_autoHideDidHide(id self, SEL _cmd) {
+    if (orig_ovc_autoHideDidHide) orig_ovc_autoHideDidHide(self, _cmd);
+    UIView *ov = [self respondsToSelector:@selector(videoPlayerOverlayView)] ? [self videoPlayerOverlayView] : nil;
+    YTVFullscreenControlsHolder *h = ov ? objc_getAssociatedObject(ov, kYTVFSControlsKey) : nil;
+    if (h && h.fsContainerView) {
+        h.fsContainerView.hidden = YES;
+        h.fsContainerView.alpha = 0.0f;
+    }
+}
+
+static void (*orig_ovc_autoHideWillShow)(id, SEL) = NULL;
+static void hook_ovc_autoHideWillShow(id self, SEL _cmd) {
+    if (orig_ovc_autoHideWillShow) orig_ovc_autoHideWillShow(self, _cmd);
+    UIView *ov = [self respondsToSelector:@selector(videoPlayerOverlayView)] ? [self videoPlayerOverlayView] : nil;
+    YTVFullscreenControlsHolder *h = ov ? objc_getAssociatedObject(ov, kYTVFSControlsKey) : nil;
+    if (h && h.fsContainerView && !h.screenLocked) {
+        NSInteger layout = [ov respondsToSelector:@selector(playerViewLayout)] ? [ov playerViewLayout] : 0;
+        CGRect b = ov.bounds;
+        if (layout == 2 && b.size.width >= 480.0f && b.size.height >= 280.0f) {
+            h.fsContainerView.hidden = NO;
+            h.fsContainerView.alpha = 1.0f;
+            [ov bringSubviewToFront:h.fsContainerView];
+        }
+    }
+}
+
 static BOOL (*orig_ovc_shouldReceiveTouch)(id, SEL, id, UITouch *) = NULL;
 static BOOL hook_ovc_shouldReceiveTouch(id self, SEL _cmd, id gr, UITouch *touch) {
     if (touch && touch.view) {
         UIView *v = touch.view;
         while (v) {
-            if ([v isKindOfClass:[UIButton class]] && v.tag >= 9101 && v.tag <= 9199) {
+            if ([v isKindOfClass:[YTVHitThroughContainerView class]] ||
+                ([v isKindOfClass:[UIButton class]] && v.tag >= 9101 && v.tag <= 9199)) {
                 return NO;
             }
             if ([v isKindOfClass:objc_getClass("YTVideoPlayerOverlayView")]) break;
@@ -2367,13 +2543,25 @@ static void hook_pvc_loadPlayer(id self, SEL _cmd, id data, id video, id cpn) {
 }
 
 static void YTVFullscreenControlsInit(void) {
+    Class baseOverlayCls = objc_getClass("YTPlayerOverlayView");
+    if (baseOverlayCls) {
+        MSHookMessageEx(baseOverlayCls, @selector(setAutoHideViewAlpha:), (IMP)hook_overlay_setAutoHideAlpha, (IMP *)&orig_overlay_setAutoHideAlpha);
+    }
+
     Class overlayCls = objc_getClass("YTVideoPlayerOverlayView");
     if (overlayCls) {
+        MSHookMessageEx(overlayCls, @selector(hitTest:withEvent:), (IMP)hook_overlay_hitTest, (IMP *)&orig_overlay_hitTest);
         MSHookMessageEx(overlayCls, @selector(layoutSubviews), (IMP)hook_overlay_layoutSubviews, (IMP *)&orig_overlay_layoutSubviews);
         MSHookMessageEx(overlayCls, @selector(setPlayerViewLayout:), (IMP)hook_overlay_setLayout, (IMP *)&orig_overlay_setLayout);
         MSHookMessageEx(overlayCls, @selector(showPlayButton), (IMP)hook_overlay_showPlay, (IMP *)&orig_overlay_showPlay);
         MSHookMessageEx(overlayCls, @selector(showPauseButton), (IMP)hook_overlay_showPause, (IMP *)&orig_overlay_showPause);
         MSHookMessageEx(overlayCls, @selector(showReplayButton), (IMP)hook_overlay_showReplay, (IMP *)&orig_overlay_showReplay);
+    }
+
+    Class videoOVC = objc_getClass("YTVideoPlayerOverlayViewController");
+    if (videoOVC) {
+        MSHookMessageEx(videoOVC, @selector(autoHideViewDidHide), (IMP)hook_ovc_autoHideDidHide, (IMP *)&orig_ovc_autoHideDidHide);
+        MSHookMessageEx(videoOVC, @selector(autoHideViewWillShow), (IMP)hook_ovc_autoHideWillShow, (IMP *)&orig_ovc_autoHideWillShow);
     }
 
     Class baseOVC = objc_getClass("YTPlayerOverlayViewController");

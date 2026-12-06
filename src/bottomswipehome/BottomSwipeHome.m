@@ -11,8 +11,15 @@
 - (BOOL)isLockScreenVisible;
 - (BOOL)isLockScreenActive;
 - (BOOL)unlockUIFromSource:(int)source withOptions:(NSDictionary *)options;
+- (void)unlockWithRequest:(id)request completion:(void (^)(BOOL))completion;
+- (BOOL)_attemptUnlockWithPasscode:(NSString *)passcode finishUIUnlock:(BOOL)finish;
+- (void)setSource:(int)source;
+- (void)setIntent:(int)intent;
+- (void)setName:(NSString *)name;
 - (void)homeButtonShowPasscodeRecognizerRequestsPasscodeUIToBeShown:(id)recognizer;
 - (BOOL)handleHomeButtonSinglePressUp;
+- (BOOL)isShowingHomescreen;
+- (void)_returnToHomeScreenWithCompletion:(void (^)(BOOL))completion;
 - (BOOL)isAppSwitcherShowing;
 - (BOOL)isVisible;
 - (UIView *)viewForSystemGestureRecognizer:(UIGestureRecognizer *)recognizer;
@@ -53,9 +60,8 @@ static void BSHLog(NSString *fmt, ...) {
     }
 }
 
-// Left+Center 78% of bottom edge -> Unlock (LockScreen) or Home (Inside App / Switcher).
-// Rightmost 22% stays dedicated to Control Center so sliders & toggles remain accessible.
-static const CGFloat kBSHHomeZoneWidthRatio = 0.78f;
+// 100% of bottom edge dedicated to Unlock (LockScreen) / Home (Inside App / Switcher); Control Center reveal disabled.
+static const CGFloat kBSHHomeZoneWidthRatio = 1.0f;
 
 typedef NS_ENUM(NSInteger, BSHGestureMode) {
     BSHGestureModePassThrough = 0,
@@ -64,7 +70,6 @@ typedef NS_ENUM(NSInteger, BSHGestureMode) {
 
 static BSHGestureMode gActiveMode = BSHGestureModePassThrough;
 static BOOL gTriggeredThisSwipe = NO;
-static BOOL gForceAllowLockGesture = NO;
 
 static BOOL BSHIsScreenLocked(void) {
     Class lsCls = objc_getClass("SBLockScreenManager");
@@ -87,20 +92,17 @@ static BOOL BSHShouldActAsHome(void) {
             return YES;
         }
     }
+    if (app && [app respondsToSelector:@selector(isShowingHomescreen)]) {
+        if (![app isShowingHomescreen]) {
+            return YES;
+        }
+    }
     return NO;
 }
 
 static BOOL BSHIsInHomeSwipeZone(id ccController, UIGestureRecognizer *gr) {
-    if (!gr) return NO;
-    UIView *v = nil;
-    if (ccController && [ccController respondsToSelector:@selector(viewForSystemGestureRecognizer:)]) {
-        v = [ccController viewForSystemGestureRecognizer:gr];
-    }
-    if (!v) v = gr.view;
-    CGFloat w = (v && v.bounds.size.width > 1.0f) ? v.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
-    if (w <= 1.0f) return NO;
-    CGPoint loc = v ? [gr locationInView:v] : [gr locationInView:nil];
-    return (loc.x >= 0.0f && loc.x < w * kBSHHomeZoneWidthRatio);
+    (void)ccController;
+    return (gr != nil && kBSHHomeZoneWidthRatio >= 0.99f);
 }
 
 static void BSHPerformUnlockOrHome(void) {
@@ -108,12 +110,29 @@ static void BSHPerformUnlockOrHome(void) {
         Class lsCls = objc_getClass("SBLockScreenManager");
         id ls = (lsCls && [lsCls respondsToSelector:@selector(sharedInstance)]) ? [lsCls sharedInstance] : nil;
         if (!ls) return;
-        BOOL unlocked = NO;
-        if ([ls respondsToSelector:@selector(unlockUIFromSource:withOptions:)]) {
-            unlocked = [ls unlockUIFromSource:12 withOptions:nil];
+
+        Class reqCls = objc_getClass("SBLockScreenUnlockRequest");
+        if (reqCls && [ls respondsToSelector:@selector(unlockWithRequest:completion:)]) {
+            id req = [[reqCls alloc] init];
+            if (req) {
+                if ([req respondsToSelector:@selector(setSource:)]) [req setSource:23];
+                if ([req respondsToSelector:@selector(setIntent:)]) [req setIntent:2];
+                if ([req respondsToSelector:@selector(setName:)]) [req setName:@"SBDashBoardSlideUpToAppController"];
+                [ls unlockWithRequest:req completion:^(BOOL ok) {
+                    BSHLog(@"LockScreen unlockWithRequest completion ok=%d locked=%d", ok, BSHIsScreenLocked());
+                }];
+            }
         }
-        BSHLog(@"LockScreen swipe-up unlock -> ok=%d", unlocked);
-        if (!unlocked && [ls respondsToSelector:@selector(homeButtonShowPasscodeRecognizerRequestsPasscodeUIToBeShown:)]) {
+
+        BOOL unlocked = !BSHIsScreenLocked();
+        if (!unlocked && [ls respondsToSelector:@selector(unlockUIFromSource:withOptions:)]) {
+            unlocked = [ls unlockUIFromSource:23 withOptions:@{@"SBUIUnlockOptionsTurnOnScreenFirstKey": @YES}];
+        }
+        if (BSHIsScreenLocked() && [ls respondsToSelector:@selector(_attemptUnlockWithPasscode:finishUIUnlock:)]) {
+            unlocked = [ls _attemptUnlockWithPasscode:nil finishUIUnlock:YES];
+        }
+        BSHLog(@"LockScreen swipe-up unlock -> ok=%d stillLocked=%d", unlocked, BSHIsScreenLocked());
+        if (BSHIsScreenLocked() && [ls respondsToSelector:@selector(homeButtonShowPasscodeRecognizerRequestsPasscodeUIToBeShown:)]) {
             [ls homeButtonShowPasscodeRecognizerRequestsPasscodeUIToBeShown:nil];
         }
         return;
@@ -121,71 +140,89 @@ static void BSHPerformUnlockOrHome(void) {
 
     Class uiCls = objc_getClass("SBUIController");
     id ui = (uiCls && [uiCls respondsToSelector:@selector(sharedInstance)]) ? [uiCls sharedInstance] : nil;
+    BOOL handled = NO;
     if (ui && [ui respondsToSelector:@selector(handleHomeButtonSinglePressUp)]) {
-        BOOL handled = [ui handleHomeButtonSinglePressUp];
-        BSHLog(@"In-app swipe-up Home -> handled=%d", handled);
+        handled = [ui handleHomeButtonSinglePressUp];
     }
+    if (!handled) {
+        UIApplication *app = [UIApplication sharedApplication];
+        if (app && [app respondsToSelector:@selector(_returnToHomeScreenWithCompletion:)]) {
+            [app _returnToHomeScreenWithCompletion:nil];
+            handled = YES;
+        }
+    }
+    BSHLog(@"In-app swipe-up Home -> handled=%d", handled);
+}
+
+static BOOL (*orig_cc_allowShow)(id, SEL) = NULL;
+static BOOL hook_cc_allowShow(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return NO;
 }
 
 static BOOL (*orig_cc_allowShowSys)(id, SEL) = NULL;
 static BOOL hook_cc_allowShowSys(id self, SEL _cmd) {
-    if (gForceAllowLockGesture && (BSHIsScreenLocked() || BSHShouldActAsHome())) {
-        return YES;
-    }
-    return orig_cc_allowShowSys ? orig_cc_allowShowSys(self, _cmd) : NO;
+    (void)self; (void)_cmd;
+    return (BSHIsScreenLocked() || BSHShouldActAsHome());
 }
 
 static BOOL (*orig_cc_allowShowTransitionSys)(id, SEL) = NULL;
 static BOOL hook_cc_allowShowTransitionSys(id self, SEL _cmd) {
-    if (gForceAllowLockGesture && (BSHIsScreenLocked() || BSHShouldActAsHome())) {
-        return YES;
-    }
-    return orig_cc_allowShowTransitionSys ? orig_cc_allowShowTransitionSys(self, _cmd) : NO;
+    (void)self; (void)_cmd;
+    return (BSHIsScreenLocked() || BSHShouldActAsHome());
 }
 
 static BOOL (*orig_cc_shouldShowGrabber)(id, SEL) = NULL;
 static BOOL hook_cc_shouldShowGrabber(id self, SEL _cmd) {
-    UIGestureRecognizer *gr = (UIGestureRecognizer *)BSHGetIvarId(self, "_controlCenterGestureRecognizer");
-    if (gr && BSHIsInHomeSwipeZone(self, gr)) {
-        return NO;
-    }
-    return orig_cc_shouldShowGrabber ? orig_cc_shouldShowGrabber(self, _cmd) : NO;
+    (void)self; (void)_cmd;
+    return NO;
+}
+
+static BOOL (*orig_cc_isGrabberVisible)(id, SEL) = NULL;
+static BOOL hook_cc_isGrabberVisible(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return NO;
+}
+
+static BOOL (*orig_cc_inGrabberOnlyMode)(id, SEL) = NULL;
+static BOOL hook_cc_inGrabberOnlyMode(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return NO;
+}
+
+static void (*orig_cc_beginSysPres)(id, SEL, id) = NULL;
+static void hook_cc_beginSysPres(id self, SEL _cmd, id gr) {
+    (void)self; (void)_cmd; (void)gr;
 }
 
 static BOOL (*orig_cc_gestureShouldBegin)(id, SEL, UIGestureRecognizer *) = NULL;
 static BOOL hook_cc_gestureShouldBegin(id self, SEL _cmd, UIGestureRecognizer *gr) {
-    BOOL inZone = BSHIsInHomeSwipeZone(self, gr);
+    (void)self; (void)_cmd;
     BOOL locked = BSHIsScreenLocked();
     BOOL inApp = !locked && BSHShouldActAsHome();
-
-    if (inZone && (locked || inApp)) {
-        gForceAllowLockGesture = YES;
-        BOOL orig = orig_cc_gestureShouldBegin ? orig_cc_gestureShouldBegin(self, _cmd, gr) : YES;
-        gForceAllowLockGesture = NO;
-        BOOL alreadyVisible = [self respondsToSelector:@selector(isVisible)] && [self isVisible];
-        return alreadyVisible ? orig : YES;
+    if (gr && (locked || inApp)) {
+        return YES;
     }
-    return orig_cc_gestureShouldBegin ? orig_cc_gestureShouldBegin(self, _cmd, gr) : NO;
+    return NO;
 }
 
 static void (*orig_cc_handleGesture)(id, SEL, UIPanGestureRecognizer *) = NULL;
 static void hook_cc_handleGesture(id self, SEL _cmd, UIPanGestureRecognizer *gr) {
-    if (!gr) {
-        if (orig_cc_handleGesture) orig_cc_handleGesture(self, _cmd, gr);
-        return;
-    }
+    (void)_cmd;
+    if (!gr) return;
 
     UIGestureRecognizerState st = gr.state;
     if (st == UIGestureRecognizerStateBegan) {
-        BOOL inZone = BSHIsInHomeSwipeZone(self, gr);
         BOOL locked = BSHIsScreenLocked();
         BOOL inApp = !locked && BSHShouldActAsHome();
         gTriggeredThisSwipe = NO;
-        if (inZone && (locked || inApp)) {
+        if (locked || inApp) {
             gActiveMode = BSHGestureModeUnlockOrHome;
+            BSHLog(@"Bottom swipe began (locked=%d inApp=%d)", locked, inApp);
             return;
         }
         gActiveMode = BSHGestureModePassThrough;
+        return;
     }
 
     if (gActiveMode == BSHGestureModeUnlockOrHome) {
@@ -198,9 +235,9 @@ static void hook_cc_handleGesture(id self, SEL _cmd, UIPanGestureRecognizer *gr)
             if (!gTriggeredThisSwipe) {
                 CGPoint trans = v ? [gr translationInView:v] : CGPointZero;
                 CGPoint vel = v ? [gr velocityInView:v] : CGPointZero;
-                BOOL verticalEnough = (fabsf((float)trans.y) >= fabsf((float)trans.x) * 0.75f);
-                BOOL draggedUp = (trans.y <= -38.0f && verticalEnough);
-                BOOL flickedUp = (st == UIGestureRecognizerStateEnded && trans.y <= -18.0f && vel.y < -250.0f && verticalEnough);
+                BOOL verticalEnough = (fabsf((float)trans.y) >= fabsf((float)trans.x) * 0.70f);
+                BOOL draggedUp = (trans.y <= -24.0f && verticalEnough);
+                BOOL flickedUp = (st == UIGestureRecognizerStateEnded && trans.y <= -10.0f && vel.y < -150.0f && verticalEnough);
                 if (draggedUp || flickedUp) {
                     gTriggeredThisSwipe = YES;
                     BSHPerformUnlockOrHome();
@@ -214,11 +251,6 @@ static void hook_cc_handleGesture(id self, SEL _cmd, UIPanGestureRecognizer *gr)
             gActiveMode = BSHGestureModePassThrough;
             gTriggeredThisSwipe = NO;
         }
-        return;
-    }
-
-    if (orig_cc_handleGesture) {
-        orig_cc_handleGesture(self, _cmd, gr);
     }
 }
 
@@ -230,12 +262,15 @@ static void BottomSwipeHomeInit(void) {
             BSHLog(@"ERROR: SBControlCenterController not found");
             return;
         }
+        MSHookMessageEx(cc, @selector(allowShowTransition), (IMP)hook_cc_allowShow, (IMP *)&orig_cc_allowShow);
         MSHookMessageEx(cc, @selector(_allowShowTransitionSystemGesture), (IMP)hook_cc_allowShowSys, (IMP *)&orig_cc_allowShowSys);
         MSHookMessageEx(cc, @selector(allowShowTransitionSystemGesture), (IMP)hook_cc_allowShowTransitionSys, (IMP *)&orig_cc_allowShowTransitionSys);
         MSHookMessageEx(cc, @selector(_shouldShowGrabberOnFirstSwipe), (IMP)hook_cc_shouldShowGrabber, (IMP *)&orig_cc_shouldShowGrabber);
+        MSHookMessageEx(cc, @selector(isGrabberVisible), (IMP)hook_cc_isGrabberVisible, (IMP *)&orig_cc_isGrabberVisible);
+        MSHookMessageEx(cc, @selector(inGrabberOnlyMode), (IMP)hook_cc_inGrabberOnlyMode, (IMP *)&orig_cc_inGrabberOnlyMode);
+        MSHookMessageEx(cc, @selector(_beginSystemGesturePresentationWithGestureRecognizer:), (IMP)hook_cc_beginSysPres, (IMP *)&orig_cc_beginSysPres);
         MSHookMessageEx(cc, @selector(gestureRecognizerShouldBegin:), (IMP)hook_cc_gestureShouldBegin, (IMP *)&orig_cc_gestureShouldBegin);
         MSHookMessageEx(cc, @selector(_handleShowControlCenterGesture:), (IMP)hook_cc_handleGesture, (IMP *)&orig_cc_handleGesture);
-        BSHLog(@"Initialized on SpringBoard (Home/Unlock zone=%.0f%% left+center, ControlCenter=%.0f%% right)",
-               kBSHHomeZoneWidthRatio * 100.0f, (1.0f - kBSHHomeZoneWidthRatio) * 100.0f);
+        BSHLog(@"Initialized on SpringBoard (Home/Unlock zone=100%% bottom edge, ControlCenter disabled)");
     }
 }
