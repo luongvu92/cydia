@@ -27,7 +27,7 @@ CLANG = os.path.join(TC, "clang.exe")
 LIPO = os.path.join(TC, "lipo.exe")
 
 REPO_URL = "https://luongvu92.github.io/cydia"
-REPO_NAME = "LuongVu92 iOS 10 Repo"
+REPO_NAME = "iPad 4 iOS 10.3.3 Fix Youtube"
 MAINTAINER = "luongvu92 <luongvu92@users.noreply.github.com>"
 
 VI_SPEECH = {
@@ -402,7 +402,7 @@ def generate_html_and_repo_files(stanzas):
 
     release_txt = "\n".join([
         f"Origin: {REPO_NAME}",
-        "Label: LuongVu92 Repo",
+        f"Label: {REPO_NAME}",
         "Suite: stable",
         "Version: 1.0",
         "Codename: ios",
