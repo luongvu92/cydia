@@ -24,10 +24,10 @@ Description: Vá tìm kiếm giọng nói, cứu video lỗi, giữ tiếng khi 
  - Thêm nút điều khiển Fullscreen hiện đại: -10s / Phát-Tạm dừng / +10s, chỉnh tốc độ 0.75x–2x, và nút Khóa màn hình chống chạm nhầm.
  - Tự động thêm NSMicrophoneUsageDescription vào Info.plist và bộ chuỗi thoại tiếng Việt khi cài đặt.
 Filename: debs/com.luongvu92.ytvoicefix_1.0.13_iphoneos-arm.deb
-Size: 301364
-MD5sum: 13fbd22a606359cfe146962b89cb79ba
-SHA1: 1bdd7b53d862c07ec21bb476f49e7c5bb2bce43c
-SHA256: 52a16404d54ec78fba417122eb6c87b2ef4b4c58ddfa30f1121cc2c400abec4d
+Size: 301368
+MD5sum: 282ff0a417e0980f28c1d4a924050ff0
+SHA1: 219c0031dd3c61d07b1ef196dfb479e883342c66
+SHA256: 08a714f3316226166103d13469609c588525693706e612551d74f48cf0ec2bc7
 
 Package: com.luongvu92.youtubevi
 Name: YouTube Legacy Tiếng Việt
@@ -47,10 +47,10 @@ Description: Việt hóa hơn 420 chuỗi giao diện cho YouTube v2.0.0 và twe
  - Cài đặt bộ ngôn ngữ tiếng Việt cho TubeReplacer và giao diện TubeReplacerPrefs trong Cài đặt.
  - Tự động sao lưu file gốc (.ytvi_bak) và khôi phục sạch sẽ nếu gỡ cài đặt.
 Filename: debs/com.luongvu92.youtubevi_1.0.0_iphoneos-arm.deb
-Size: 26266
-MD5sum: 4026dc0787446cb65950be23221a3830
-SHA1: 59220a47c39c056bf3ced64c6c4dcfcad23ba560
-SHA256: 62abe8739bc2ffd30a23d7fe2ecea0c97748d6aee4079144b77fa4560df0a7ca
+Size: 26258
+MD5sum: 0509ed54848e3123e51ebf99f8d8c37c
+SHA1: 7871ab3656ef35d9e8037763795b0b9d4c720e56
+SHA256: 6a191354cfbdd59810764d0cad94577a7bc41f4f56667f4e143d35b0706a575a
 
 Package: com.luongvu92.ytkaraoke
 Name: YouTube Karaoke Bolero Preset
@@ -71,13 +71,13 @@ Description: Cấu hình sẵn các danh mục Karaoke Bolero đa kênh (Song ca
  - Tự động sao lưu cấu hình TubeReplacer cũ và khôi phục lại nếu gỡ gói này.
 Filename: debs/com.luongvu92.ytkaraoke_1.0.0_iphoneos-arm.deb
 Size: 11642
-MD5sum: e1ea292fd74045df0aec5b79c09f407d
-SHA1: d5fc396a6b98528dc9e1a5aa60b2e3c6ff2b16d4
-SHA256: 87a445100498f0cade3f2e5986c8d218b39317b4fe2ceb43e1598e7e5bc553c4
+MD5sum: 36ab6374dbb6f9497439f7bb69ea324c
+SHA1: 06c9913c57a7ae1ce4684aef3b027d4e241559c0
+SHA256: ac2b0a0d31cb0392089f0c80eda328cf5c9bacf5a47d8ce76e19940ee65c1129
 
 Package: com.luongvu92.bottomswipehome
 Name: BottomSwipeHome
-Version: 1.0.7
+Version: 1.0.8
 Architecture: iphoneos-arm
 Section: Tweaks
 Priority: optional
@@ -94,11 +94,11 @@ Description: Chỉ vuốt dọc từ cạnh dưới hướng hiện tại lên �
  - Ở Màn hình khóa không đặt mật khẩu: vuốt dọc từ mép dưới lên để mở khóa trực tiếp (hoặc mở bàn phím mật khẩu sau khi nhấc tay nếu có mật khẩu, không gây vô hiệu hóa máy).
  - Trong ứng dụng / đa nhiệm: vuốt dọc từ mép dưới lên để thoát về Home ngay lập tức, tắt grabber và xử lý mọi ứng dụng kể cả toàn màn hình.
  - Tắt hoàn toàn cử chỉ mở Trung tâm kiểm soát (Control Center) để tránh xung đột với thao tác vuốt về Home.
-Filename: debs/com.luongvu92.bottomswipehome_1.0.7_iphoneos-arm.deb
-Size: 19614
-MD5sum: 9e27493009c0545f0f19512137a5bb93
-SHA1: e6524cda38b1f21601de55bf2423425df5911abe
-SHA256: 569737e33bcc9c0548074accbfe69c1eef3dcc1f4b32af427b70079393c34bb0
+Filename: debs/com.luongvu92.bottomswipehome_1.0.8_iphoneos-arm.deb
+Size: 19602
+MD5sum: 4413bb0379ad7efdceda9d67a90fe9af
+SHA1: 6f0f690d41ee62d1105a646ef462ea8138dd2e56
+SHA256: 70f51c3e460f35bf090f8cbcdb25fd80cf4fad2a3a224a5c922dddab2e3f509d
 
 Package: com.luongvu92.touchdeadzone
 Name: TouchDeadZone
@@ -118,7 +118,7 @@ Description: Chặn cảm ứng ma / liệt tại các vùng vỡ kính ở tầ
  - Mặc định khi cài mới đặt Enabled = false để an toàn tuyệt đối trên máy bình thường; không ghi đè cấu hình có sẵn khi nâng cấp.
  - Hỗ trợ file tắt khẩn cấp /var/mobile/touchdeadzone_disable và log kiểm tra tọa độ /tmp/tdz_debug.log.
 Filename: debs/com.luongvu92.touchdeadzone_1.0.0_iphoneos-arm.deb
-Size: 13534
-MD5sum: 4aefd58c8e3dc5503106d377073d58a6
-SHA1: 68ec00af2dbd8a04e1e9f1a5deddebb9757fd6f2
-SHA256: 46500f0c47c54e309f8e7082b7641b913f9d5e8e382e426c7100f994839070a2
+Size: 13538
+MD5sum: 985627f2edcb99b880be2f1cf85aad9f
+SHA1: f170802eb8a06bb5c04dc37d399cd88b6044fe95
+SHA256: d6137e045a093a2cd3dba02657b5904f8fcc44b0c0bf798c6b3560faccbbc4df

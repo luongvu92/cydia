@@ -42,7 +42,7 @@ Cấu hình sẵn các danh mục Karaoke Bolero đa kênh (Song ca, Tone Nữ, 
 
 - **Tương thích:** iOS 8.0 – 10.3.x, cần cài sẵn YouTube v2.0.0 + TubeReplacer.
 
-### BottomSwipeHome (`com.luongvu92.bottomswipehome` v1.0.7)
+### BottomSwipeHome (`com.luongvu92.bottomswipehome` v1.0.8)
 Chỉ vuốt dọc từ cạnh dưới hướng hiện tại lên để mở khóa màn hình khóa và thoát ứng dụng về Home trên iOS 10.
 
 - Mở rộng vùng bắt đầu và độ nhạy góc vuốt tự nhiên (kể cả khi vuốt nhanh từ mép dưới hoặc hơi chéo ngón tay cái) để không bị rớt thao tác thoát app, đồng thời vẫn chặn hoàn toàn vuốt từ mép trái/phải/trên hoặc vuốt ngang.

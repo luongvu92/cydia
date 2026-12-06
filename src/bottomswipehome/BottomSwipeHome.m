@@ -45,6 +45,8 @@
 - (BOOL)_isUnlockDisabled;
 - (BOOL)canUIUnlockFromSource:(int)source;
 - (BOOL)canBeDeactivatedForUIUnlockFromSource:(int)source;
+- (UIInterfaceOrientation)_touchInterfaceOrientation;
+- (UIInterfaceOrientation)activeInterfaceOrientation;
 @end
 
 static void BSHLog(NSString *fmt, ...) {
@@ -88,14 +90,28 @@ static CGPoint gStartLocInCur = {0.0f, 0.0f};
 static CGRect gBeganCurBounds = {{0.0f, 0.0f}, {768.0f, 1024.0f}};
 static CFAbsoluteTime gLastActionTs = 0.0;
 
-static CGRect BSHCurrentScreenBounds(void) {
+static UIInterfaceOrientation BSHActiveOrientation(UIGestureRecognizer *gr) {
+    if (gr && [gr respondsToSelector:@selector(_touchInterfaceOrientation)]) {
+        UIInterfaceOrientation o = [(id)gr _touchInterfaceOrientation];
+        if (o != UIInterfaceOrientationUnknown) return o;
+    }
+    UIApplication *app = [UIApplication sharedApplication];
+    if (app && [app respondsToSelector:@selector(activeInterfaceOrientation)]) {
+        UIInterfaceOrientation o = [(id)app activeInterfaceOrientation];
+        if (o != UIInterfaceOrientationUnknown) return o;
+    }
+    return app ? [app statusBarOrientation] : UIInterfaceOrientationPortrait;
+}
+
+static CGRect BSHCurrentScreenBounds(UIGestureRecognizer *gr, UIInterfaceOrientation *outOrient) {
+    UIInterfaceOrientation orient = BSHActiveOrientation(gr);
+    if (outOrient) *outOrient = orient;
     UIScreen *scr = [UIScreen mainScreen];
     if (!scr) return CGRectMake(0.0f, 0.0f, 768.0f, 1024.0f);
     if ([scr respondsToSelector:@selector(coordinateSpace)]) {
         CGRect b = scr.coordinateSpace.bounds;
         if (b.size.width > 1.0f && b.size.height > 1.0f) return b;
     }
-    UIInterfaceOrientation orient = [[UIApplication sharedApplication] statusBarOrientation];
     CGRect fb = scr.bounds;
     CGFloat minSide = MIN(fb.size.width, fb.size.height);
     CGFloat maxSide = MAX(fb.size.width, fb.size.height);
@@ -105,21 +121,23 @@ static CGRect BSHCurrentScreenBounds(void) {
     return CGRectMake(0.0f, 0.0f, minSide, maxSide);
 }
 
-static CGPoint BSHPointInCurrentSpace(UIView *win, CGPoint ptInWin, CGRect *outCurBounds) {
-    CGRect curB = BSHCurrentScreenBounds();
+static CGPoint BSHPointInCurrentSpace(UIGestureRecognizer *gr, UIView *win, CGPoint ptInWin, CGRect *outCurBounds, UIInterfaceOrientation *outOrient) {
+    UIInterfaceOrientation orient = UIInterfaceOrientationPortrait;
+    CGRect curB = BSHCurrentScreenBounds(gr, &orient);
     if (outCurBounds) *outCurBounds = curB;
+    if (outOrient) *outOrient = orient;
     UIScreen *scr = [UIScreen mainScreen];
-    if (win && scr && [scr respondsToSelector:@selector(coordinateSpace)] &&
-        [win respondsToSelector:@selector(convertPoint:toCoordinateSpace:)]) {
-        return [win convertPoint:ptInWin toCoordinateSpace:scr.coordinateSpace];
-    }
     CGRect wb = win ? win.bounds : (scr ? scr.bounds : CGRectMake(0.0f, 0.0f, 768.0f, 1024.0f));
-    UIInterfaceOrientation orient = [[UIApplication sharedApplication] statusBarOrientation];
+    // NOTE: On iOS 10 FBSystemGestureWindow stays unrotated (768x1024) and convertPoint:toCoordinateSpace: returns unrotated coords.
     if (wb.size.width > wb.size.height && curB.size.width > curB.size.height) {
         return ptInWin;
     }
     if (wb.size.width <= wb.size.height && curB.size.width <= curB.size.height && orient != UIInterfaceOrientationPortraitUpsideDown) {
         return ptInWin;
+    }
+    if (wb.size.width <= wb.size.height && curB.size.width > curB.size.height && !UIInterfaceOrientationIsLandscape(orient)) {
+        orient = UIInterfaceOrientationLandscapeLeft;
+        if (outOrient) *outOrient = orient;
     }
     switch (orient) {
         case UIInterfaceOrientationPortraitUpsideDown:
@@ -133,20 +151,16 @@ static CGPoint BSHPointInCurrentSpace(UIView *win, CGPoint ptInWin, CGRect *outC
     }
 }
 
-static CGPoint BSHVectorInCurrentSpace(UIView *win, CGPoint vecInWin) {
+static CGPoint BSHVectorInCurrentSpace(UIGestureRecognizer *gr, UIView *win, CGPoint vecInWin) {
+    UIInterfaceOrientation orient = UIInterfaceOrientationPortrait;
+    CGRect curB = BSHCurrentScreenBounds(gr, &orient);
     UIScreen *scr = [UIScreen mainScreen];
-    if (win && scr && [scr respondsToSelector:@selector(coordinateSpace)] &&
-        [win respondsToSelector:@selector(convertPoint:toCoordinateSpace:)]) {
-        id curSpace = scr.coordinateSpace;
-        CGPoint p0 = [win convertPoint:CGPointZero toCoordinateSpace:curSpace];
-        CGPoint p1 = [win convertPoint:vecInWin toCoordinateSpace:curSpace];
-        return CGPointMake(p1.x - p0.x, p1.y - p0.y);
-    }
-    UIInterfaceOrientation orient = [[UIApplication sharedApplication] statusBarOrientation];
     CGRect wb = win ? win.bounds : (scr ? scr.bounds : CGRectMake(0.0f, 0.0f, 768.0f, 1024.0f));
-    CGRect curB = BSHCurrentScreenBounds();
     if ((wb.size.width > wb.size.height) == (curB.size.width > curB.size.height) && orient != UIInterfaceOrientationPortraitUpsideDown) {
         return vecInWin;
+    }
+    if (wb.size.width <= wb.size.height && curB.size.width > curB.size.height && !UIInterfaceOrientationIsLandscape(orient)) {
+        orient = UIInterfaceOrientationLandscapeLeft;
     }
     switch (orient) {
         case UIInterfaceOrientationPortraitUpsideDown:
@@ -386,11 +400,12 @@ static BOOL hook_cc_gestureShouldBegin(id self, SEL _cmd, UIGestureRecognizer *g
     UIView *win = gr.view;
     if (win) {
         CGRect curB = CGRectZero;
+        UIInterfaceOrientation orient = UIInterfaceOrientationPortrait;
         CGPoint locWin = [gr locationInView:win];
-        CGPoint startCur = BSHPointInCurrentSpace(win, locWin, &curB);
+        CGPoint startCur = BSHPointInCurrentSpace(gr, win, locWin, &curB, &orient);
         if (!BSHIsBottomEdgeStart(startCur, curB)) {
-            BSHLog(@"ShouldBegin REJECT non-bottom startWin=(%.0f,%.0f) startCur=(%.0f,%.0f) cur=%.0fx%.0f winB=%.0fx%.0f",
-                   locWin.x, locWin.y, startCur.x, startCur.y,
+            BSHLog(@"ShouldBegin REJECT non-bottom o=%d startWin=(%.0f,%.0f) startCur=(%.0f,%.0f) cur=%.0fx%.0f winB=%.0fx%.0f",
+                   (int)orient, locWin.x, locWin.y, startCur.x, startCur.y,
                    curB.size.width, curB.size.height,
                    win.bounds.size.width, win.bounds.size.height);
             return NO;
@@ -424,19 +439,20 @@ static void hook_cc_handleGesture(id self, SEL _cmd, UIPanGestureRecognizer *gr)
         gBeganPassVisible = locked ? BSHIsPasscodeUIVisible(BSHGetLockScreenManager()) : NO;
         if (locked || inApp) {
             gStartLocInWin = win ? [gr locationInView:win] : CGPointZero;
-            CGRect curB = BSHCurrentScreenBounds();
-            CGPoint startCur = BSHPointInCurrentSpace(win, gStartLocInWin, &curB);
+            CGRect curB = CGRectZero;
+            UIInterfaceOrientation orient = UIInterfaceOrientationPortrait;
+            CGPoint startCur = BSHPointInCurrentSpace(gr, win, gStartLocInWin, &curB, &orient);
             gStartLocInCur = startCur;
             gBeganCurBounds = curB;
             if (!BSHIsBottomEdgeStart(startCur, curB)) {
                 gActiveMode = BSHGestureModePassThrough;
-                BSHLog(@"Bottom swipe REJECTED non-bottom startWin=(%.0f,%.0f) startCur=(%.0f,%.0f) cur=%.0fx%.0f",
-                       gStartLocInWin.x, gStartLocInWin.y, startCur.x, startCur.y, curB.size.width, curB.size.height);
+                BSHLog(@"Bottom swipe REJECTED non-bottom o=%d startWin=(%.0f,%.0f) startCur=(%.0f,%.0f) cur=%.0fx%.0f",
+                       (int)orient, gStartLocInWin.x, gStartLocInWin.y, startCur.x, startCur.y, curB.size.width, curB.size.height);
                 return;
             }
             gActiveMode = BSHGestureModeUnlockOrHome;
-            BSHLog(@"Bottom swipe began (locked=%d passVis=%d inApp=%d startWin=(%.0f,%.0f) startCur=(%.0f,%.0f) cur=%.0fx%.0f)",
-                   locked, gBeganPassVisible, inApp,
+            BSHLog(@"Bottom swipe began (o=%d locked=%d passVis=%d inApp=%d startWin=(%.0f,%.0f) startCur=(%.0f,%.0f) cur=%.0fx%.0f)",
+                   (int)orient, locked, gBeganPassVisible, inApp,
                    gStartLocInWin.x, gStartLocInWin.y,
                    startCur.x, startCur.y,
                    curB.size.width, curB.size.height);
@@ -452,10 +468,10 @@ static void hook_cc_handleGesture(id self, SEL _cmd, UIPanGestureRecognizer *gr)
         CGPoint velWin = win ? [gr velocityInView:win] : CGPointZero;
 
         CGRect curB = gBeganCurBounds;
-        CGPoint curCur = BSHPointInCurrentSpace(win, curWin, &curB);
+        CGPoint curCur = BSHPointInCurrentSpace(gr, win, curWin, &curB, NULL);
         CGPoint locDeltaCur = CGPointMake(curCur.x - gStartLocInCur.x, curCur.y - gStartLocInCur.y);
-        CGPoint transCur = BSHVectorInCurrentSpace(win, transWin);
-        CGPoint velCur = BSHVectorInCurrentSpace(win, velWin);
+        CGPoint transCur = BSHVectorInCurrentSpace(gr, win, transWin);
+        CGPoint velCur = BSHVectorInCurrentSpace(gr, win, velWin);
 
         CGFloat upLoc = -locDeltaCur.y;
         CGFloat horizLoc = fabsf((float)locDeltaCur.x);
@@ -558,6 +574,6 @@ static void BottomSwipeHomeInit(void) {
             MSHookMessageEx(db, @selector(isSystemGesturePermittedForPresentingController:), (IMP)hook_db_isSysGesturePermitted, (IMP *)&orig_db_isSysGesturePermitted);
         }
 
-        BSHLog(@"Initialized v1.0.7 on SpringBoard (responsive bottom-up unlock/Home swipe + ShouldBegin diagnostics)");
+        BSHLog(@"Initialized v1.0.8 on SpringBoard (fixed Portrait FBSystemGestureWindow -> Landscape/Portrait rotation transform)");
     }
 }
