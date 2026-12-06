@@ -7,17 +7,22 @@
 
 @interface NSObject (BSHSpringBoardCompat)
 + (instancetype)sharedInstance;
++ (instancetype)sharedInstanceIfExists;
++ (instancetype)mainDisplayManager;
 - (BOOL)isUILocked;
 - (BOOL)isLockScreenVisible;
 - (BOOL)isLockScreenActive;
 - (BOOL)unlockUIFromSource:(int)source withOptions:(NSDictionary *)options;
 - (void)unlockWithRequest:(id)request completion:(void (^)(BOOL))completion;
-- (BOOL)_attemptUnlockWithPasscode:(NSString *)passcode finishUIUnlock:(BOOL)finish;
 - (void)setSource:(int)source;
 - (void)setIntent:(int)intent;
 - (void)setName:(NSString *)name;
+- (void)setPasscodeVisible:(BOOL)visible animated:(BOOL)animated;
 - (void)homeButtonShowPasscodeRecognizerRequestsPasscodeUIToBeShown:(id)recognizer;
 - (void)noteMenuButtonSinglePress;
+- (id)dashBoardViewController;
+- (BOOL)isPasscodeLockVisible;
+- (BOOL)isSystemGesturePermittedForPresentingController:(id)controller;
 - (id)_userAuthController;
 - (BOOL)hasPasscodeSet;
 - (BOOL)isAuthenticated;
@@ -27,7 +32,10 @@
 - (void)_returnToHomeScreenWithCompletion:(void (^)(BOOL))completion;
 - (BOOL)isAppSwitcherShowing;
 - (BOOL)isVisible;
-- (UIView *)viewForSystemGestureRecognizer:(UIGestureRecognizer *)recognizer;
+- (BOOL)isGestureWithTypeAllowed:(NSUInteger)type;
+- (BOOL)_isGestureWithTypeAllowed:(NSUInteger)type;
+- (void)_disableSystemGesture:(id)gr withType:(NSUInteger)type;
+- (void)_evaluateEnablement;
 - (id)_accessibilityFrontMostApplication;
 @end
 
@@ -56,7 +64,7 @@ static void BSHLog(NSString *fmt, ...) {
     }
 }
 
-// 100% of bottom edge dedicated to Unlock (LockScreen) / Home (Inside App / Switcher); Control Center reveal disabled.
+// 100% of bottom edge dedicated to Unlock/Passcode (LockScreen) or Home (Inside App / Switcher); Control Center reveal disabled.
 
 typedef NS_ENUM(NSInteger, BSHGestureMode) {
     BSHGestureModePassThrough = 0,
@@ -65,8 +73,11 @@ typedef NS_ENUM(NSInteger, BSHGestureMode) {
 
 static BSHGestureMode gActiveMode = BSHGestureModePassThrough;
 static BOOL gTriggeredThisSwipe = NO;
+static BOOL gBeganLocked = NO;
+static BOOL gBeganPassVisible = NO;
 static CGPoint gStartLocInWin = {0.0f, 0.0f};
 static int gSwipeEdge = 0; // 0=bottom(-y), 1=top(+y), 2=right(-x), 3=left(+x)
+static CFAbsoluteTime gLastActionTs = 0.0;
 
 static int BSHDetectClosestEdge(CGPoint pt, CGRect b) {
     CGFloat w = b.size.width > 1.0f ? b.size.width : 768.0f;
@@ -92,18 +103,39 @@ static void BSHProjectEdge(int edge, CGPoint v, CGFloat *outInward, CGFloat *out
     }
 }
 
-static BOOL BSHIsScreenLocked(void) {
+static id BSHGetLockScreenManager(void) {
     Class lsCls = objc_getClass("SBLockScreenManager");
-    id ls = (lsCls && [lsCls respondsToSelector:@selector(sharedInstance)]) ? [lsCls sharedInstance] : nil;
+    if (!lsCls) return nil;
+    if ([lsCls respondsToSelector:@selector(sharedInstanceIfExists)]) {
+        return [lsCls sharedInstanceIfExists];
+    }
+    return [lsCls respondsToSelector:@selector(sharedInstance)] ? [lsCls sharedInstance] : nil;
+}
+
+static BOOL BSHIsScreenLocked(void) {
+    id ls = BSHGetLockScreenManager();
     if (!ls) return NO;
     if ([ls respondsToSelector:@selector(isUILocked)] && [ls isUILocked]) return YES;
     if ([ls respondsToSelector:@selector(isLockScreenVisible)] && [ls isLockScreenVisible]) return YES;
     return NO;
 }
 
+static BOOL BSHIsPasscodeUIVisible(id ls) {
+    if (!ls) return NO;
+    if ([ls respondsToSelector:@selector(_isPasscodeVisible)] && [ls _isPasscodeVisible]) return YES;
+    id db = [ls respondsToSelector:@selector(dashBoardViewController)] ? [ls dashBoardViewController] : nil;
+    if (db && [db respondsToSelector:@selector(isPasscodeLockVisible)] && [db isPasscodeLockVisible]) return YES;
+    return NO;
+}
+
 static BOOL BSHShouldActAsHome(void) {
     Class uiCls = objc_getClass("SBUIController");
-    id ui = (uiCls && [uiCls respondsToSelector:@selector(sharedInstance)]) ? [uiCls sharedInstance] : nil;
+    id ui = nil;
+    if (uiCls && [uiCls respondsToSelector:@selector(sharedInstanceIfExists)]) {
+        ui = [uiCls sharedInstanceIfExists];
+    } else if (uiCls && [uiCls respondsToSelector:@selector(sharedInstance)]) {
+        ui = [uiCls sharedInstance];
+    }
     if (ui && [ui respondsToSelector:@selector(isAppSwitcherShowing)] && [ui isAppSwitcherShowing]) {
         return YES;
     }
@@ -121,50 +153,62 @@ static BOOL BSHShouldActAsHome(void) {
     return NO;
 }
 
-static void BSHPerformUnlockOrHome(void) {
-    if (BSHIsScreenLocked()) {
-        Class lsCls = objc_getClass("SBLockScreenManager");
-        id ls = (lsCls && [lsCls respondsToSelector:@selector(sharedInstance)]) ? [lsCls sharedInstance] : nil;
-        if (!ls) return;
+static void BSHPerformLockScreenSwipeUp(void) {
+    id ls = BSHGetLockScreenManager();
+    if (!ls || !BSHIsScreenLocked()) return;
 
-        id auth = [ls respondsToSelector:@selector(_userAuthController)] ? [ls _userAuthController] : nil;
-        BOOL hasPass = (auth && [auth respondsToSelector:@selector(hasPasscodeSet)]) ? [auth hasPasscodeSet] : NO;
-        BOOL isAuth = (auth && [auth respondsToSelector:@selector(isAuthenticated)]) ? [auth isAuthenticated] : YES;
-
-        Class reqCls = objc_getClass("SBLockScreenUnlockRequest");
-        if (reqCls && [ls respondsToSelector:@selector(unlockWithRequest:completion:)]) {
-            id req = [[reqCls alloc] init];
-            if (req) {
-                if ([req respondsToSelector:@selector(setSource:)]) [req setSource:10];
-                if ([req respondsToSelector:@selector(setIntent:)]) [req setIntent:3];
-                if ([req respondsToSelector:@selector(setName:)]) [req setName:@"BSHBottomSwipeUnlock"];
-                [ls unlockWithRequest:req completion:^(BOOL ok) {
-                    BSHLog(@"LockScreen unlockWithRequest(10,3) ok=%d uiLocked=%d lsVis=%d passVis=%d",
-                           ok,
-                           [ls respondsToSelector:@selector(isUILocked)] ? [ls isUILocked] : -1,
-                           [ls respondsToSelector:@selector(isLockScreenVisible)] ? [ls isLockScreenVisible] : -1,
-                           [ls respondsToSelector:@selector(_isPasscodeVisible)] ? [ls _isPasscodeVisible] : -1);
-                }];
-            }
-        }
-
-        BOOL unlocked = !BSHIsScreenLocked();
-        if (!unlocked && [ls respondsToSelector:@selector(unlockUIFromSource:withOptions:)]) {
-            unlocked = [ls unlockUIFromSource:10 withOptions:@{@"SBUIUnlockOptionsTurnOnScreenFirstKey": @YES}];
-        }
-        if (BSHIsScreenLocked() && !hasPass && [ls respondsToSelector:@selector(noteMenuButtonSinglePress)]) {
-            [ls noteMenuButtonSinglePress];
-        }
-        BSHLog(@"LockScreen swipe-up unlock -> ok=%d hasPass=%d isAuth=%d uiLocked=%d passVis=%d",
-               unlocked, hasPass, isAuth,
-               [ls respondsToSelector:@selector(isUILocked)] ? [ls isUILocked] : -1,
-               [ls respondsToSelector:@selector(_isPasscodeVisible)] ? [ls _isPasscodeVisible] : -1);
-        if (BSHIsScreenLocked() && [ls respondsToSelector:@selector(homeButtonShowPasscodeRecognizerRequestsPasscodeUIToBeShown:)]) {
-            [ls homeButtonShowPasscodeRecognizerRequestsPasscodeUIToBeShown:nil];
-        }
+    if (BSHIsPasscodeUIVisible(ls)) {
+        BSHLog(@"LockScreen passcode keypad already visible -> swipe ignored safely");
         return;
     }
 
+    id auth = [ls respondsToSelector:@selector(_userAuthController)] ? [ls _userAuthController] : nil;
+    BOOL hasPass = (auth && [auth respondsToSelector:@selector(hasPasscodeSet)]) ? [auth hasPasscodeSet] : NO;
+    BOOL isAuth = (auth && [auth respondsToSelector:@selector(isAuthenticated)]) ? [auth isAuthenticated] : YES;
+
+    if (hasPass && !isAuth) {
+        // Show passcode keypad cleanly AFTER finger lifts; never call unlock/attempt APIs that could fail attempts.
+        BOOL shown = NO;
+        if ([ls respondsToSelector:@selector(setPasscodeVisible:animated:)]) {
+            [ls setPasscodeVisible:YES animated:YES];
+            shown = YES;
+        } else if ([ls respondsToSelector:@selector(homeButtonShowPasscodeRecognizerRequestsPasscodeUIToBeShown:)]) {
+            [ls homeButtonShowPasscodeRecognizerRequestsPasscodeUIToBeShown:nil];
+            shown = YES;
+        }
+        BSHLog(@"LockScreen swipe-up (passcode set) -> showPasscode=%d passVis=%d",
+               shown, BSHIsPasscodeUIVisible(ls));
+        return;
+    }
+
+    // No passcode (or already authenticated): unlock directly to Home screen.
+    Class reqCls = objc_getClass("SBLockScreenUnlockRequest");
+    if (reqCls && [ls respondsToSelector:@selector(unlockWithRequest:completion:)]) {
+        id req = [[reqCls alloc] init];
+        if (req) {
+            if ([req respondsToSelector:@selector(setSource:)]) [req setSource:10];
+            if ([req respondsToSelector:@selector(setIntent:)]) [req setIntent:2];
+            if ([req respondsToSelector:@selector(setName:)]) [req setName:@"BSHBottomSwipeUnlock"];
+            [ls unlockWithRequest:req completion:^(BOOL ok) {
+                BSHLog(@"LockScreen unlockWithRequest(10,2) ok=%d uiLocked=%d",
+                       ok, [ls respondsToSelector:@selector(isUILocked)] ? [ls isUILocked] : -1);
+            }];
+            return;
+        }
+    }
+
+    BOOL unlocked = NO;
+    if ([ls respondsToSelector:@selector(unlockUIFromSource:withOptions:)]) {
+        unlocked = [ls unlockUIFromSource:10 withOptions:@{@"SBUIUnlockOptionsTurnOnScreenFirstKey": @YES}];
+    }
+    if (!unlocked && BSHIsScreenLocked() && [ls respondsToSelector:@selector(noteMenuButtonSinglePress)]) {
+        [ls noteMenuButtonSinglePress];
+    }
+    BSHLog(@"LockScreen fallback unlock -> ok=%d uiLocked=%d",
+           unlocked, [ls respondsToSelector:@selector(isUILocked)] ? [ls isUILocked] : -1);
+}
+
+static void BSHPerformHomeAction(void) {
     Class uiCls = objc_getClass("SBUIController");
     id ui = (uiCls && [uiCls respondsToSelector:@selector(sharedInstance)]) ? [uiCls sharedInstance] : nil;
     BOOL handled = NO;
@@ -222,15 +266,51 @@ static void hook_cc_beginSysPres(id self, SEL _cmd, id gr) {
     (void)self; (void)_cmd; (void)gr;
 }
 
+static BOOL (*orig_sgm_isAllowed)(id, SEL, NSUInteger) = NULL;
+static BOOL hook_sgm_isAllowed(id self, SEL _cmd, NSUInteger type) {
+    if (type == 3) {
+        return YES;
+    }
+    return orig_sgm_isAllowed ? orig_sgm_isAllowed(self, _cmd, type) : YES;
+}
+
+static BOOL (*orig_sgm_privIsAllowed)(id, SEL, NSUInteger) = NULL;
+static BOOL hook_sgm_privIsAllowed(id self, SEL _cmd, NSUInteger type) {
+    if (type == 3) {
+        return YES;
+    }
+    return orig_sgm_privIsAllowed ? orig_sgm_privIsAllowed(self, _cmd, type) : YES;
+}
+
+static void (*orig_sgm_disableGesture)(id, SEL, id, NSUInteger) = NULL;
+static void hook_sgm_disableGesture(id self, SEL _cmd, id gr, NSUInteger type) {
+    // Keep ControlCenter's edge pan recognizer attached on LockScreen so BottomSwipeHome stays active.
+    if (type == 3) {
+        return;
+    }
+    if (orig_sgm_disableGesture) {
+        orig_sgm_disableGesture(self, _cmd, gr, type);
+    }
+}
+
+static BOOL (*orig_db_isSysGesturePermitted)(id, SEL, id) = NULL;
+static BOOL hook_db_isSysGesturePermitted(id self, SEL _cmd, id controller) {
+    Class ccCls = objc_getClass("SBControlCenterController");
+    if (ccCls && controller && [controller isKindOfClass:ccCls]) {
+        return YES;
+    }
+    return orig_db_isSysGesturePermitted ? orig_db_isSysGesturePermitted(self, _cmd, controller) : YES;
+}
+
 static BOOL (*orig_cc_gestureShouldBegin)(id, SEL, UIGestureRecognizer *) = NULL;
 static BOOL hook_cc_gestureShouldBegin(id self, SEL _cmd, UIGestureRecognizer *gr) {
     (void)self; (void)_cmd;
+    if (!gr) return NO;
+    gr.cancelsTouchesInView = YES;
+    gr.delaysTouchesEnded = YES;
     BOOL locked = BSHIsScreenLocked();
     BOOL inApp = !locked && BSHShouldActAsHome();
-    if (gr && (locked || inApp)) {
-        return YES;
-    }
-    return NO;
+    return (locked || inApp);
 }
 
 static void (*orig_cc_handleGesture)(id, SEL, UIPanGestureRecognizer *) = NULL;
@@ -241,16 +321,21 @@ static void hook_cc_handleGesture(id self, SEL _cmd, UIPanGestureRecognizer *gr)
     UIView *win = gr.view;
     UIGestureRecognizerState st = gr.state;
     if (st == UIGestureRecognizerStateBegan) {
+        gr.cancelsTouchesInView = YES;
+        gr.delaysTouchesEnded = YES;
         BOOL locked = BSHIsScreenLocked();
         BOOL inApp = !locked && BSHShouldActAsHome();
         gTriggeredThisSwipe = NO;
+        gBeganLocked = locked;
+        gBeganPassVisible = locked ? BSHIsPasscodeUIVisible(BSHGetLockScreenManager()) : NO;
         if (locked || inApp) {
             gActiveMode = BSHGestureModeUnlockOrHome;
             gStartLocInWin = win ? [gr locationInView:win] : CGPointZero;
             CGRect wb = win ? win.bounds : [UIScreen mainScreen].bounds;
             gSwipeEdge = BSHDetectClosestEdge(gStartLocInWin, wb);
-            BSHLog(@"Bottom swipe began (locked=%d inApp=%d edge=%d start=(%.0f,%.0f) win=%.0fx%.0f)",
-                   locked, inApp, gSwipeEdge, gStartLocInWin.x, gStartLocInWin.y, wb.size.width, wb.size.height);
+            BSHLog(@"Bottom swipe began (locked=%d passVis=%d inApp=%d edge=%d start=(%.0f,%.0f) win=%.0fx%.0f)",
+                   locked, gBeganPassVisible, inApp, gSwipeEdge,
+                   gStartLocInWin.x, gStartLocInWin.y, wb.size.width, wb.size.height);
             return;
         }
         gActiveMode = BSHGestureModePassThrough;
@@ -274,13 +359,28 @@ static void hook_cc_handleGesture(id self, SEL _cmd, UIPanGestureRecognizer *gr)
         CGFloat bestOrtho = (inLoc >= inTrans) ? orthoLoc : orthoTrans;
         (void)orthoVel;
 
-        if ((st == UIGestureRecognizerStateChanged || st == UIGestureRecognizerStateEnded) && !gTriggeredThisSwipe) {
-            BOOL dirOk = (bestInward >= bestOrtho * 0.45f);
-            BOOL draggedInward = (bestInward >= 10.0f && dirOk);
-            BOOL endedSwipe = (st == UIGestureRecognizerStateEnded && (bestInward >= 3.0f || inVel >= 50.0f) && bestInward >= -4.0f);
-            if (draggedInward || endedSwipe) {
-                gTriggeredThisSwipe = YES;
-                BSHPerformUnlockOrHome();
+        BOOL dirOk = (bestInward >= bestOrtho * 0.45f);
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+
+        if (gBeganLocked) {
+            // Wait for finger lift (Ended) on LockScreen so Passcode keypad never slides under active touches.
+            if (st == UIGestureRecognizerStateEnded && !gTriggeredThisSwipe && !gBeganPassVisible) {
+                BOOL swipeOk = (bestInward >= 18.0f || inVel >= 110.0f) && bestInward >= -2.0f && (dirOk || bestInward >= 24.0f);
+                if (swipeOk && (now - gLastActionTs >= 0.45)) {
+                    gTriggeredThisSwipe = YES;
+                    gLastActionTs = now;
+                    BSHPerformLockScreenSwipeUp();
+                }
+            }
+        } else {
+            if ((st == UIGestureRecognizerStateChanged || st == UIGestureRecognizerStateEnded) && !gTriggeredThisSwipe) {
+                BOOL draggedInward = (bestInward >= 14.0f && dirOk);
+                BOOL endedSwipe = (st == UIGestureRecognizerStateEnded && (bestInward >= 6.0f || inVel >= 80.0f) && bestInward >= -2.0f);
+                if ((draggedInward || endedSwipe) && (now - gLastActionTs >= 0.35)) {
+                    gTriggeredThisSwipe = YES;
+                    gLastActionTs = now;
+                    BSHPerformHomeAction();
+                }
             }
         }
 
@@ -288,13 +388,31 @@ static void hook_cc_handleGesture(id self, SEL _cmd, UIPanGestureRecognizer *gr)
             st == UIGestureRecognizerStateCancelled ||
             st == UIGestureRecognizerStateFailed) {
             if (!gTriggeredThisSwipe) {
-                BSHLog(@"Bottom swipe end NO-TRIG st=%ld edge=%d in=%.1f inVel=%.0f loc=(%.0f,%.0f) trans=(%.1f,%.1f)",
-                       (long)st, gSwipeEdge, bestInward, inVel, loc.x, loc.y, trans.x, trans.y);
+                BSHLog(@"Bottom swipe end NO-TRIG locked=%d passVis=%d st=%ld edge=%d in=%.1f inVel=%.0f",
+                       gBeganLocked, gBeganPassVisible, (long)st, gSwipeEdge, bestInward, inVel);
             }
             gActiveMode = BSHGestureModePassThrough;
             gTriggeredThisSwipe = NO;
+            gBeganLocked = NO;
+            gBeganPassVisible = NO;
         }
     }
+}
+
+static id (*orig_cc_init)(id, SEL) = NULL;
+static id hook_cc_init(id self, SEL _cmd) {
+    id res = orig_cc_init ? orig_cc_init(self, _cmd) : self;
+    if (res) {
+        Ivar iv = class_getInstanceVariable([res class], "_controlCenterGestureRecognizer");
+        if (iv) {
+            id gr = object_getIvar(res, iv);
+            if ([gr isKindOfClass:[UIGestureRecognizer class]]) {
+                [(UIGestureRecognizer *)gr setCancelsTouchesInView:YES];
+                [(UIGestureRecognizer *)gr setDelaysTouchesEnded:YES];
+            }
+        }
+    }
+    return res;
 }
 
 __attribute__((constructor))
@@ -305,6 +423,7 @@ static void BottomSwipeHomeInit(void) {
             BSHLog(@"ERROR: SBControlCenterController not found");
             return;
         }
+        MSHookMessageEx(cc, @selector(init), (IMP)hook_cc_init, (IMP *)&orig_cc_init);
         MSHookMessageEx(cc, @selector(allowShowTransition), (IMP)hook_cc_allowShow, (IMP *)&orig_cc_allowShow);
         MSHookMessageEx(cc, @selector(_allowShowTransitionSystemGesture), (IMP)hook_cc_allowShowSys, (IMP *)&orig_cc_allowShowSys);
         MSHookMessageEx(cc, @selector(allowShowTransitionSystemGesture), (IMP)hook_cc_allowShowTransitionSys, (IMP *)&orig_cc_allowShowTransitionSys);
@@ -314,6 +433,19 @@ static void BottomSwipeHomeInit(void) {
         MSHookMessageEx(cc, @selector(_beginSystemGesturePresentationWithGestureRecognizer:), (IMP)hook_cc_beginSysPres, (IMP *)&orig_cc_beginSysPres);
         MSHookMessageEx(cc, @selector(gestureRecognizerShouldBegin:), (IMP)hook_cc_gestureShouldBegin, (IMP *)&orig_cc_gestureShouldBegin);
         MSHookMessageEx(cc, @selector(_handleShowControlCenterGesture:), (IMP)hook_cc_handleGesture, (IMP *)&orig_cc_handleGesture);
-        BSHLog(@"Initialized on SpringBoard (Home/Unlock zone=100%% bottom edge, ControlCenter disabled)");
+
+        Class sgm = objc_getClass("SBSystemGestureManager");
+        if (sgm) {
+            MSHookMessageEx(sgm, @selector(isGestureWithTypeAllowed:), (IMP)hook_sgm_isAllowed, (IMP *)&orig_sgm_isAllowed);
+            MSHookMessageEx(sgm, @selector(_isGestureWithTypeAllowed:), (IMP)hook_sgm_privIsAllowed, (IMP *)&orig_sgm_privIsAllowed);
+            MSHookMessageEx(sgm, @selector(_disableSystemGesture:withType:), (IMP)hook_sgm_disableGesture, (IMP *)&orig_sgm_disableGesture);
+        }
+
+        Class db = objc_getClass("SBDashBoardViewController");
+        if (db) {
+            MSHookMessageEx(db, @selector(isSystemGesturePermittedForPresentingController:), (IMP)hook_db_isSysGesturePermitted, (IMP *)&orig_db_isSysGesturePermitted);
+        }
+
+        BSHLog(@"Initialized v1.0.4 on SpringBoard (LockScreen-safe Unlock/Passcode + Home swipe)");
     }
 }

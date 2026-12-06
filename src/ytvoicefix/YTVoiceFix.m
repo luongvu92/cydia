@@ -1348,9 +1348,23 @@ static NSArray *hook_extractItemsFromFeed(id self, SEL _cmd, id json) {
 - (NSArray *)streams;
 + (id)streamWithURL:(NSURL *)url MIMEType:(NSString *)mime format:(NSInteger)fmt;
 + (id)streamWithURL:(NSURL *)url format:(NSInteger)fmt encrypted:(BOOL)enc precached:(BOOL)pre;
+- (id)userAuth;
+- (id)authentication;
+- (NSString *)sapisid;
+- (BOOL)authorizeNSRequest:(NSMutableURLRequest *)request;
+- (void)showPlayerErrorWithMessage:(NSString *)msg;
+- (void)makePlayerRequestWithVideoID:(id)videoID responseBlock:(id)respBlock errorBlock:(id)errBlock;
 @end
 
 static NSString *gYTVLastPlayerVideoId = nil;
+static id gYTVLastUserAuth = nil;
+static NSString *gYTVLastFailVid = nil;
+static NSString *gYTVLastFailStatus = nil;
+static NSString *gYTVLastFailReason = nil;
+static CFAbsoluteTime gYTVLastFailTs = 0.0;
+static CFAbsoluteTime gYTVBotCooldownUntil = 0.0;
+static NSString *gYTVVisitorData = nil;
+static CFAbsoluteTime gYTVVisitorDataTs = 0.0;
 static NSObject *gYTVPlayerLock = nil;
 
 static void YTVEnsurePlayerLock(void) {
@@ -1367,6 +1381,42 @@ static NSString *YTVGetLastPlayerVideoId(void) {
     }
 }
 
+static id YTVCurrentSignedInAuth(void) {
+    YTVEnsurePlayerLock();
+    id ua = nil;
+    @synchronized (gYTVPlayerLock) {
+        ua = gYTVLastUserAuth;
+    }
+    if (!ua || ![ua respondsToSelector:@selector(authentication)]) return nil;
+    id auth = [ua authentication];
+    if (!auth) return nil;
+    if (![auth respondsToSelector:@selector(authorizeNSRequest:)]) return nil;
+    if ([auth respondsToSelector:@selector(sapisid)]) {
+        NSString *sap = [auth sapisid];
+        if (![sap isKindOfClass:[NSString class]] || [sap length] == 0) return nil;
+    }
+    return auth;
+}
+
+static void YTVRecordPlayerFailure(NSString *vid, NSString *status, NSString *reason) {
+    YTVEnsurePlayerLock();
+    @synchronized (gYTVPlayerLock) {
+        gYTVLastFailVid = [vid copy];
+        gYTVLastFailStatus = [status copy];
+        gYTVLastFailReason = [reason copy];
+        gYTVLastFailTs = CFAbsoluteTimeGetCurrent();
+    }
+}
+
+static void YTVResetPlayerFailure(void) {
+    YTVEnsurePlayerLock();
+    @synchronized (gYTVPlayerLock) {
+        gYTVLastFailStatus = nil;
+        gYTVLastFailReason = nil;
+        gYTVLastFailTs = 0.0;
+    }
+}
+
 static id (*orig_playerBody)(id, SEL, id, id, id, id) = NULL;
 static id hook_playerBody(id self, SEL _cmd, id videoId, id poToken, id signatureTimestamp, id client) {
     if ([videoId isKindOfClass:[NSString class]] && [videoId length] > 0) {
@@ -1378,7 +1428,54 @@ static id hook_playerBody(id self, SEL _cmd, id videoId, id poToken, id signatur
     return orig_playerBody ? orig_playerBody(self, _cmd, videoId, poToken, signatureTimestamp, client) : nil;
 }
 
-static NSDictionary *YTVFetchPlayerJSON(NSString *videoId, NSDictionary *clientInfo, NSString *userAgent) {
+static NSString *YTVGetVisitorData(void) {
+    YTVEnsurePlayerLock();
+    @synchronized (gYTVPlayerLock) {
+        if (gYTVVisitorData && (CFAbsoluteTimeGetCurrent() - gYTVVisitorDataTs) < 1800.0) {
+            return gYTVVisitorData;
+        }
+    }
+    NSURL *url = [NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 3.0;
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:@"Mozilla/5.0" forHTTPHeaderField:@"User-Agent"];
+    NSDictionary *body = @{ @"context": @{ @"client": @{ @"clientName": @"WEB", @"clientVersion": @"2.20260301.00.00" } } };
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    if (!req.HTTPBody) return nil;
+
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.timeoutIntervalForRequest = 3.0;
+    cfg.timeoutIntervalForResource = 4.0;
+    NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSString *vd = nil;
+    [[sess dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if (data && [data length] > 0) {
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([obj isKindOfClass:[NSDictionary class]]) {
+                id rc = obj[@"responseContext"];
+                if ([rc isKindOfClass:[NSDictionary class]] && [rc[@"visitorData"] isKindOfClass:[NSString class]]) {
+                    vd = rc[@"visitorData"];
+                }
+            }
+        }
+        dispatch_semaphore_signal(sem);
+    }] resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)));
+    [sess finishTasksAndInvalidate];
+
+    if ([vd length] > 0) {
+        @synchronized (gYTVPlayerLock) {
+            gYTVVisitorData = [vd copy];
+            gYTVVisitorDataTs = CFAbsoluteTimeGetCurrent();
+        }
+    }
+    return vd;
+}
+
+static NSDictionary *YTVFetchPlayerJSONWithAuth(NSString *videoId, NSDictionary *clientInfo, NSString *userAgent, id authObj) {
     if (!videoId || [videoId length] == 0 || !clientInfo) return nil;
     NSURL *url = [NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/player?prettyPrint=false"];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
@@ -1386,6 +1483,9 @@ static NSDictionary *YTVFetchPlayerJSON(NSString *videoId, NSDictionary *clientI
     req.timeoutInterval = 5.0;
     [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     if (userAgent) [req setValue:userAgent forHTTPHeaderField:@"User-Agent"];
+    if (authObj && [authObj respondsToSelector:@selector(authorizeNSRequest:)]) {
+        [authObj authorizeNSRequest:req];
+    }
     NSDictionary *body = @{
         @"context": @{ @"client": clientInfo },
         @"videoId": videoId,
@@ -1841,6 +1941,7 @@ static id hook_translateJSON(id self, SEL _cmd, id json, NSError * __autoreleasi
 
     NSArray *curStreams = (res && [res respondsToSelector:@selector(streams)]) ? [res streams] : nil;
     if (res && [curStreams count] > 0) {
+        YTVResetPlayerFailure();
         return res;
     }
 
@@ -1850,54 +1951,165 @@ static id hook_translateJSON(id self, SEL _cmd, id json, NSError * __autoreleasi
 
     NSDictionary *ps = [dict[@"playabilityStatus"] isKindOfClass:[NSDictionary class]] ? dict[@"playabilityStatus"] : @{};
     NSDictionary *sd = [dict[@"streamingData"] isKindOfClass:[NSDictionary class]] ? dict[@"streamingData"] : @{};
-    YTVLog(@"Player empty streams: vid=%@ status=%@ fmts=%lu hls=%d af=%lu",
+    NSString *origStatus = [ps[@"status"] isKindOfClass:[NSString class]] ? ps[@"status"] : @"";
+    NSString *origReason = [ps[@"reason"] isKindOfClass:[NSString class]] ? ps[@"reason"] : @"";
+    YTVLog(@"Player empty streams: vid=%@ status=%@ fmts=%lu hls=%d af=%lu reason=%@",
            vid,
-           ps[@"status"] ?: @"(nil)",
+           [origStatus length] > 0 ? origStatus : @"(nil)",
            (unsigned long)([sd[@"formats"] isKindOfClass:[NSArray class]] ? [sd[@"formats"] count] : 0),
            (sd[@"hlsManifestUrl"] != nil),
-           (unsigned long)([sd[@"adaptiveFormats"] isKindOfClass:[NSArray class]] ? [sd[@"adaptiveFormats"] count] : 0));
+           (unsigned long)([sd[@"adaptiveFormats"] isKindOfClass:[NSArray class]] ? [sd[@"adaptiveFormats"] count] : 0),
+           origReason);
 
+    BOOL isLoginReq = [origStatus isEqualToString:@"LOGIN_REQUIRED"];
+    BOOL isBotCheck = isLoginReq && (
+        [origReason rangeOfString:@"robot" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [origReason rangeOfString:@"bot" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [origReason rangeOfString:@"Sign in" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [origReason rangeOfString:@"Đăng nhập" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [origReason length] == 0
+    );
+
+    NSString *bestStatus = origStatus;
+    NSString *bestReason = origReason;
     NSDictionary *bestAdaptiveJson = nil;
     NSString *bestAdaptiveUA = @"com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip";
     NSDictionary *tmpV = nil, *tmpA = nil;
-    if ([ps[@"status"] isEqual:@"OK"] && YTVPickAdaptiveVideoAndAudio(dict, &tmpV, &tmpA)) {
+    if ([origStatus isEqual:@"OK"] && YTVPickAdaptiveVideoAndAudio(dict, &tmpV, &tmpA)) {
         bestAdaptiveJson = dict;
     }
 
-    NSArray *candidates = @[
-        @{
-            @"label": @"ANDROID_20.03",
-            @"ua": @"com.google.android.youtube/20.03.35 (Linux; U; Android 14) gzip",
-            @"client": @{ @"clientName": @"ANDROID", @"clientVersion": @"20.03.35", @"androidSdkVersion": @34, @"osName": @"Android", @"osVersion": @"14", @"platform": @"MOBILE", @"hl": @"vi", @"gl": @"VN" }
-        },
-        @{
-            @"label": @"ANDROID_20.51",
-            @"ua": @"com.google.android.youtube/20.51.39 (Linux; U; Android 15) gzip",
-            @"client": @{ @"clientName": @"ANDROID", @"clientVersion": @"20.51.39", @"androidSdkVersion": @35, @"osName": @"Android", @"osVersion": @"15", @"platform": @"MOBILE", @"hl": @"vi", @"gl": @"VN" }
-        },
-        @{
-            @"label": @"ANDROID_20.10_noctx",
-            @"ua": @"com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
-            @"client": @{ @"clientName": @"ANDROID", @"clientVersion": @"20.10.38", @"osName": @"Android", @"osVersion": @"11", @"platform": @"MOBILE", @"hl": @"vi", @"gl": @"VN" }
-        },
-        @{
-            @"label": @"IOS_21.08",
-            @"ua": @"com.google.ios.youtube/21.08.3 (iPhone; U; CPU iOS 18_5_0 like Mac OS X) gzip",
-            @"client": @{ @"clientName": @"IOS", @"clientVersion": @"21.08.3", @"osName": @"iPhone", @"osVersion": @"18.5.0.22F76", @"platform": @"MOBILE", @"hl": @"vi", @"gl": @"VN" }
+    NSString *vd = YTVGetVisitorData();
+    NSMutableArray *candidates = [NSMutableArray array];
+
+    // If LOGIN_REQUIRED and user is signed into YouTube app, try their own authenticated MWEB session first.
+    id signedInAuth = YTVCurrentSignedInAuth();
+    if (isLoginReq && signedInAuth) {
+        NSMutableDictionary *mwebCli = [@{
+            @"clientName": @"MWEB",
+            @"clientVersion": @"2.20260301.00.00",
+            @"hl": @"vi",
+            @"gl": @"VN"
+        } mutableCopy];
+        if ([vd length] > 0) mwebCli[@"visitorData"] = vd;
+        [candidates addObject:@{
+            @"label": @"MWEB_AUTH",
+            @"ua": @"Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1",
+            @"client": mwebCli,
+            @"auth": signedInAuth
+        }];
+    }
+
+    BOOL allowUnauthSweep = YES;
+    CFAbsoluteTime nowTs = CFAbsoluteTimeGetCurrent();
+    if (isBotCheck) {
+        @synchronized (gYTVPlayerLock) {
+            if (nowTs < gYTVBotCooldownUntil) {
+                allowUnauthSweep = NO;
+            }
         }
-    ];
+    }
+
+    if (allowUnauthSweep) {
+        NSMutableDictionary *cliVr = [@{
+            @"clientName": @"ANDROID_VR",
+            @"clientVersion": @"1.60.19",
+            @"deviceMake": @"Oculus",
+            @"deviceModel": @"Quest 3",
+            @"androidSdkVersion": @32,
+            @"osName": @"Android",
+            @"osVersion": @"12L",
+            @"hl": @"vi",
+            @"gl": @"VN"
+        } mutableCopy];
+        if ([vd length] > 0) cliVr[@"visitorData"] = vd;
+
+        NSMutableDictionary *cli2003 = [@{
+            @"clientName": @"ANDROID",
+            @"clientVersion": @"20.03.35",
+            @"androidSdkVersion": @34,
+            @"osName": @"Android",
+            @"osVersion": @"14",
+            @"platform": @"MOBILE",
+            @"hl": @"vi",
+            @"gl": @"VN"
+        } mutableCopy];
+        if ([vd length] > 0) cli2003[@"visitorData"] = vd;
+
+        NSMutableDictionary *cli2051 = [@{
+            @"clientName": @"ANDROID",
+            @"clientVersion": @"20.51.39",
+            @"androidSdkVersion": @35,
+            @"osName": @"Android",
+            @"osVersion": @"15",
+            @"platform": @"MOBILE",
+            @"hl": @"vi",
+            @"gl": @"VN"
+        } mutableCopy];
+        if ([vd length] > 0) cli2051[@"visitorData"] = vd;
+
+        NSMutableDictionary *cliIos = [@{
+            @"clientName": @"IOS",
+            @"clientVersion": @"21.08.3",
+            @"osName": @"iPhone",
+            @"osVersion": @"18.5.0.22F76",
+            @"platform": @"MOBILE",
+            @"hl": @"vi",
+            @"gl": @"VN"
+        } mutableCopy];
+        if ([vd length] > 0) cliIos[@"visitorData"] = vd;
+
+        if (isBotCheck) {
+            // Avoid hammering unauthenticated endpoints during an IP rate limit; try only ANDROID_VR once per cooldown window.
+            [candidates addObject:@{
+                @"label": @"ANDROID_VR_1.60",
+                @"ua": @"com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L) gzip",
+                @"client": cliVr
+            }];
+        } else {
+            [candidates addObject:@{
+                @"label": @"ANDROID_20.03",
+                @"ua": @"com.google.android.youtube/20.03.35 (Linux; U; Android 14) gzip",
+                @"client": cli2003
+            }];
+            [candidates addObject:@{
+                @"label": @"ANDROID_VR_1.60",
+                @"ua": @"com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L) gzip",
+                @"client": cliVr
+            }];
+            [candidates addObject:@{
+                @"label": @"ANDROID_20.51",
+                @"ua": @"com.google.android.youtube/20.51.39 (Linux; U; Android 15) gzip",
+                @"client": cli2051
+            }];
+            [candidates addObject:@{
+                @"label": @"ANDROID_20.10_noctx",
+                @"ua": @"com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
+                @"client": @{ @"clientName": @"ANDROID", @"clientVersion": @"20.10.38", @"osName": @"Android", @"osVersion": @"11", @"platform": @"MOBILE", @"hl": @"vi", @"gl": @"VN" }
+            }];
+            [candidates addObject:@{
+                @"label": @"IOS_21.08",
+                @"ua": @"com.google.ios.youtube/21.08.3 (iPhone; U; CPU iOS 18_5_0 like Mac OS X) gzip",
+                @"client": cliIos
+            }];
+        }
+    }
 
     for (NSDictionary *candCfg in candidates) {
         NSString *label = candCfg[@"label"];
         NSString *ua = candCfg[@"ua"];
         if ([label isEqualToString:@"IOS_21.08"] && bestAdaptiveJson != nil) {
-            // Only query IOS if we still lack usable adaptive streams
             continue;
         }
-        NSDictionary *cand = YTVFetchPlayerJSON(vid, candCfg[@"client"], ua);
+        NSDictionary *cand = YTVFetchPlayerJSONWithAuth(vid, candCfg[@"client"], ua, candCfg[@"auth"]);
         if (!cand) continue;
         NSString *cst = cand[@"playabilityStatus"][@"status"];
-        if (![cst isEqual:@"OK"]) continue;
+        NSString *crs = cand[@"playabilityStatus"][@"reason"];
+        if (![cst isEqual:@"OK"]) {
+            if ([cst isKindOfClass:[NSString class]] && [cst length] > 0 && [bestStatus length] == 0) bestStatus = cst;
+            if ([crs isKindOfClass:[NSString class]] && [crs length] > 0 && [bestReason length] == 0) bestReason = crs;
+            continue;
+        }
 
         if (!bestAdaptiveJson && YTVPickAdaptiveVideoAndAudio(cand, &tmpV, &tmpA)) {
             bestAdaptiveJson = cand;
@@ -1913,8 +2125,6 @@ static id hook_translateJSON(id self, SEL _cmd, id json, NSError * __autoreleasi
             NSArray *rs = YTVObjCallId(rebuilt, "streams");
             BOOL rebuiltPlayable = YTVObjCallBool(rebuilt, "isPlayable");
 
-            // Upgrade format=1 progressive MP4s emitted by TubeReplacer to YouTube 2.0.0 progressive format codes (2..5)
-            // so MLStreamManifest populates bestProgressiveStream instead of treating the MP4 URL as HLS.
             BOOL hasBadFmt1Mp4 = NO;
             for (id st in rs) {
                 int fmt = YTVObjCallInt(st, "format", -1);
@@ -1927,11 +2137,13 @@ static id hook_translateJSON(id self, SEL _cmd, id json, NSError * __autoreleasi
             id target = rebuilt ?: res;
             if (directStreams && target && ([rs count] == 0 || hasBadFmt1Mp4) && YTVAssignStreamsToVideo(target, directStreams)) {
                 if (error) *error = nil;
+                YTVResetPlayerFailure();
                 YTVLog(@"RESCUED vid=%@ via %@ progressive streams=%lu", vid, label, (unsigned long)[directStreams count]);
                 return target;
             }
             if (rebuilt && [rs count] > 0 && rebuiltPlayable) {
                 if (error) *error = nil;
+                YTVResetPlayerFailure();
                 YTVLog(@"RESCUED vid=%@ via %@ rebuilt streams=%lu", vid, label, (unsigned long)[rs count]);
                 return rebuilt;
             }
@@ -1939,12 +2151,20 @@ static id hook_translateJSON(id self, SEL _cmd, id json, NSError * __autoreleasi
                 id hlsSt = YTVBuildStreamObject([NSURL URLWithString:hlsStr], @"application/x-mpegURL", 1);
                 if (hlsSt && YTVAssignStreamsToVideo(target, @[hlsSt])) {
                     if (error) *error = nil;
+                    YTVResetPlayerFailure();
                     YTVLog(@"RESCUED vid=%@ via %@ hls", vid, label);
                     return target;
                 }
             }
         }
     }
+
+    if (isBotCheck) {
+        @synchronized (gYTVPlayerLock) {
+            gYTVBotCooldownUntil = CFAbsoluteTimeGetCurrent() + 60.0;
+        }
+    }
+    YTVRecordPlayerFailure(vid, bestStatus, bestReason);
 
     // Fallback Layer 2: Synthesize fMP4 HLS proxy from adaptiveFormats (avc1 + mp4a)
     if (bestAdaptiveJson && YTVPickAdaptiveVideoAndAudio(bestAdaptiveJson, &tmpV, &tmpA)) {
@@ -1996,6 +2216,7 @@ static id hook_translateJSON(id self, SEL _cmd, id json, NSError * __autoreleasi
                 id hlsStream = YTVBuildStreamObject(masterURL, @"application/x-mpegURL", 1);
                 if (targetVideo && hlsStream && YTVAssignStreamsToVideo(targetVideo, @[hlsStream])) {
                     if (error) *error = nil;
+                    YTVResetPlayerFailure();
                     YTVLog(@"RESCUED vid=%@ via AdaptiveHLS itag=%@+%@", vid, tmpV[@"itag"], tmpA[@"itag"]);
                     return targetVideo;
                 }
@@ -2006,12 +2227,82 @@ static id hook_translateJSON(id self, SEL _cmd, id json, NSError * __autoreleasi
     return res;
 }
 
+static void (*orig_gdata_makePlayerReq)(id, SEL, id, id, id) = NULL;
+static void hook_gdata_makePlayerReq(id self, SEL _cmd, id videoID, id respBlock, id errBlock) {
+    YTVEnsurePlayerLock();
+    @synchronized (gYTVPlayerLock) {
+        if ([videoID isKindOfClass:[NSString class]] && [videoID length] > 0) {
+            gYTVLastPlayerVideoId = [videoID copy];
+        }
+        id ua = [self respondsToSelector:@selector(userAuth)] ? [self userAuth] : YTVGetIvarId(self, "_userAuth");
+        if (ua) gYTVLastUserAuth = ua;
+    }
+    if (orig_gdata_makePlayerReq) {
+        orig_gdata_makePlayerReq(self, _cmd, videoID, respBlock, errBlock);
+    }
+}
+
+static NSString *YTVRewriteMisleadingPlayerError(NSString *msg) {
+    YTVEnsurePlayerLock();
+    NSString *st = nil, *rs = nil;
+    CFAbsoluteTime ts = 0.0;
+    @synchronized (gYTVPlayerLock) {
+        st = gYTVLastFailStatus;
+        rs = gYTVLastFailReason;
+        ts = gYTVLastFailTs;
+    }
+    if (!st || (CFAbsoluteTimeGetCurrent() - ts) > 20.0) return msg;
+
+    BOOL isGenericDeleted = !msg || [msg length] == 0 ||
+        [msg rangeOfString:@"đã bị xóa" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [msg rangeOfString:@"deleted" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [msg rangeOfString:@"Lỗi phát" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [msg rangeOfString:@"error occurred" options:NSCaseInsensitiveSearch].location != NSNotFound;
+    if (!isGenericDeleted) return msg;
+
+    if ([st isEqualToString:@"LOGIN_REQUIRED"]) {
+        if ([rs length] > 0) {
+            return [NSString stringWithFormat:@"YouTube: %@\nHãy đăng nhập trong YouTube hoặc đổi mạng Wi-Fi/4G rồi thử lại.", rs];
+        }
+        return @"YouTube đang yêu cầu xác nhận không phải robot.\nHãy đăng nhập trong YouTube hoặc đổi mạng Wi-Fi/4G rồi thử lại.";
+    }
+    if ([rs length] > 0) {
+        return [NSString stringWithFormat:@"YouTube: %@", rs];
+    }
+    return msg;
+}
+
+static void (*orig_watch_base_showErr)(id, SEL, id) = NULL;
+static void hook_watch_base_showErr(id self, SEL _cmd, NSString *msg) {
+    NSString *rewritten = YTVRewriteMisleadingPlayerError(msg);
+    if (orig_watch_base_showErr) orig_watch_base_showErr(self, _cmd, rewritten);
+}
+
+static void (*orig_watch_ipad_showErr)(id, SEL, id) = NULL;
+static void hook_watch_ipad_showErr(id self, SEL _cmd, NSString *msg) {
+    NSString *rewritten = YTVRewriteMisleadingPlayerError(msg);
+    if (orig_watch_ipad_showErr) orig_watch_ipad_showErr(self, _cmd, rewritten);
+}
+
+static void (*orig_watch_iphone_showErr)(id, SEL, id) = NULL;
+static void hook_watch_iphone_showErr(id self, SEL _cmd, NSString *msg) {
+    NSString *rewritten = YTVRewriteMisleadingPlayerError(msg);
+    if (orig_watch_iphone_showErr) orig_watch_iphone_showErr(self, _cmd, rewritten);
+}
+
 static BOOL gYTVFeedHooked = NO;
 static void YTVTryHookTubeReplacerFeeds(void) {
     if (gYTVFeedHooked) return;
     Class vTrans = NSClassFromString(@"TRVideoTranslator");
     Class fTrans = NSClassFromString(@"TRFeedTranslator");
     if (!vTrans || !fTrans) return;
+    Class gdSvc = NSClassFromString(@"YTGDataService");
+    if (gdSvc) {
+        MSHookMessageEx(gdSvc,
+                        @selector(makePlayerRequestWithVideoID:responseBlock:errorBlock:),
+                        (IMP)hook_gdata_makePlayerReq,
+                        (IMP *)&orig_gdata_makePlayerReq);
+    }
     Class reqBuilder = NSClassFromString(@"TRRequestBuilder");
     if (reqBuilder) {
         Class reqMeta = object_getClass((id)reqBuilder);
@@ -2913,6 +3204,21 @@ static void YTVFeedFixInit(void) {
             MSHookMessageEx(guideTV, @selector(feedEntryIndexWithIndexPath:), (IMP)hook_feedEntryIndexWithIP, (IMP *)&orig_feedEntryIndexWithIP);
             MSHookMessageEx(guideTV, @selector(indexPathForFeedEntryIndex:), (IMP)hook_ipForFeedEntryIndex, (IMP *)&orig_ipForFeedEntryIndex);
             YTVLog(@"Hooked YTGuideTableView to remove Live tab cleanly");
+        }
+
+        SEL errSel = @selector(showPlayerErrorWithMessage:);
+        Class baseWatch = objc_getClass("YTBaseWatchViewController");
+        IMP baseImp = baseWatch ? class_getMethodImplementation(baseWatch, errSel) : NULL;
+        if (baseWatch && class_getInstanceMethod(baseWatch, errSel)) {
+            MSHookMessageEx(baseWatch, errSel, (IMP)hook_watch_base_showErr, (IMP *)&orig_watch_base_showErr);
+        }
+        Class ipadWatch = objc_getClass("YTWatchViewController_iPad");
+        if (ipadWatch && class_getInstanceMethod(ipadWatch, errSel) && class_getMethodImplementation(ipadWatch, errSel) != baseImp) {
+            MSHookMessageEx(ipadWatch, errSel, (IMP)hook_watch_ipad_showErr, (IMP *)&orig_watch_ipad_showErr);
+        }
+        Class iphoneWatch = objc_getClass("YTWatchViewController_iPhone");
+        if (iphoneWatch && class_getInstanceMethod(iphoneWatch, errSel) && class_getMethodImplementation(iphoneWatch, errSel) != baseImp) {
+            MSHookMessageEx(iphoneWatch, errSel, (IMP)hook_watch_iphone_showErr, (IMP *)&orig_watch_iphone_showErr);
         }
 
         YTVTryHookTubeReplacerFeeds();

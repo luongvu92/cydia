@@ -61,13 +61,13 @@ PACKAGES_META = [
     {
         "id": "com.luongvu92.ytvoicefix",
         "name": "YouTube Legacy All-in-One Fix",
-        "version": "1.0.3",
+        "version": "1.0.4",
         "section": "Tweaks",
         "depends": "mobilesubstrate, firmware (>= 9.0)",
         "short_desc": "Vá tìm kiếm giọng nói, cứu video lỗi luồng phát, lọc feed & thêm nút Fullscreen hiện đại cho YouTube v2.0.0.",
         "highlights": [
             "Sửa tìm kiếm giọng nói Google Speech v2 (khởi động mic tức thì, không mất âm đầu, cắt cuối câu tự nhiên, hỗ trợ tiếng Việt & ngôn ngữ máy).",
-            "Cứu các video báo 'Video đã bị xóa' / 'Không có luồng phát' trên YouTube cũ bằng progressive streams + bộ ghép AdaptiveHLS cục bộ.",
+            "Cứu các video báo 'Video đã bị xóa' / 'Không có luồng phát' bằng visitorData động + đa client (ANDROID/ANDROID_VR/IOS) + bộ ghép AdaptiveHLS cục bộ + hỗ trợ phiên đăng nhập YouTube + giảm spam rate-limit và hiển thị đúng lý do khi YouTube yêu cầu xác minh robot.",
             "Lọc item lỗi/đã xóa trên bảng tin, giữ nút phân trang, gỡ mục 'Trực tiếp' bị lỗi, vá crash openURL:nil.",
             "Thêm nút điều khiển Fullscreen hiện đại: -10s / Phát-Tạm dừng / +10s, chỉnh tốc độ 0.75x–2x, và nút Khóa màn hình chống chạm nhầm.",
             "Tự động thêm NSMicrophoneUsageDescription vào Info.plist và bộ chuỗi thoại tiếng Việt khi cài đặt.",
@@ -105,12 +105,13 @@ PACKAGES_META = [
     {
         "id": "com.luongvu92.bottomswipehome",
         "name": "BottomSwipeHome",
-        "version": "1.0.3",
+        "version": "1.0.4",
         "section": "Tweaks",
         "depends": "mobilesubstrate, firmware (>= 10.0), firmware (<< 11.0)",
         "short_desc": "Vuốt từ cạnh dưới lên để mở khóa màn hình khóa và thoát ứng dụng về Home trên iOS 10.",
         "highlights": [
-            "Vuốt từ mép dưới lên (toàn bộ 100% cạnh dưới) ở Màn hình khóa để mở khóa bằng SBLockScreenUnlockRequest.",
+            "Vuốt từ mép dưới lên (toàn bộ 100% cạnh dưới) ở Màn hình khóa để mở khóa (hoặc mở bàn phím mật khẩu sau khi nhấc tay, không trượt nhầm phím gây vô hiệu hóa máy).",
+            "Giữ cử chỉ cạnh dưới luôn hoạt động trên Màn hình khóa qua SBSystemGestureManager & SBDashBoardViewController và cách ly chạm (cancelsTouchesInView).",
             "Trong ứng dụng / đa nhiệm: vuốt từ mép dưới lên để thoát về Home ngay lập tức, tắt grabber và xử lý mọi ứng dụng kể cả toàn màn hình.",
             "Tắt hoàn toàn cử chỉ mở Trung tâm kiểm soát (Control Center) để tránh xung đột với thao tác vuốt về Home.",
         ],
