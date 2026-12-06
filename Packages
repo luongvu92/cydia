@@ -25,9 +25,9 @@ Description: Vá tìm kiếm giọng nói, cứu video lỗi, giữ tiếng khi 
  - Tự động thêm NSMicrophoneUsageDescription vào Info.plist và bộ chuỗi thoại tiếng Việt khi cài đặt.
 Filename: debs/com.luongvu92.ytvoicefix_1.0.13_iphoneos-arm.deb
 Size: 301364
-MD5sum: 687b6e4e7934b8051c9f8d04dd80b850
-SHA1: 53315e53009a35653f2d591afcf82033e6462b2c
-SHA256: 6196b18cdc9a67d8504b86a10f128f9ddc5f3055c4520e7143158a56251650e5
+MD5sum: 13fbd22a606359cfe146962b89cb79ba
+SHA1: 1bdd7b53d862c07ec21bb476f49e7c5bb2bce43c
+SHA256: 52a16404d54ec78fba417122eb6c87b2ef4b4c58ddfa30f1121cc2c400abec4d
 
 Package: com.luongvu92.youtubevi
 Name: YouTube Legacy Tiếng Việt
@@ -47,10 +47,10 @@ Description: Việt hóa hơn 420 chuỗi giao diện cho YouTube v2.0.0 và twe
  - Cài đặt bộ ngôn ngữ tiếng Việt cho TubeReplacer và giao diện TubeReplacerPrefs trong Cài đặt.
  - Tự động sao lưu file gốc (.ytvi_bak) và khôi phục sạch sẽ nếu gỡ cài đặt.
 Filename: debs/com.luongvu92.youtubevi_1.0.0_iphoneos-arm.deb
-Size: 26260
-MD5sum: 2dcea4c69d638272087a521f3a150c85
-SHA1: 07215ea8baf93b2754622e3741d272288f240b82
-SHA256: e7f122f756aa80530b92ff13ee7ab6fe05e1bcb51f58e4d5d18470ee060cabbf
+Size: 26266
+MD5sum: 4026dc0787446cb65950be23221a3830
+SHA1: 59220a47c39c056bf3ced64c6c4dcfcad23ba560
+SHA256: 62abe8739bc2ffd30a23d7fe2ecea0c97748d6aee4079144b77fa4560df0a7ca
 
 Package: com.luongvu92.ytkaraoke
 Name: YouTube Karaoke Bolero Preset
@@ -70,14 +70,14 @@ Description: Cấu hình sẵn các danh mục Karaoke Bolero đa kênh (Song ca
  - Đổi nhãn menu sang 'Karaoke Bolero' & thanh tìm kiếm thành 'Tìm bài hát Karaoke...'.
  - Tự động sao lưu cấu hình TubeReplacer cũ và khôi phục lại nếu gỡ gói này.
 Filename: debs/com.luongvu92.ytkaraoke_1.0.0_iphoneos-arm.deb
-Size: 11648
-MD5sum: 5a2f5650fa1e166f06745236e4b9fb01
-SHA1: 928e46f07f6b0527575f97360fcd02609c62ca1c
-SHA256: d39a2d9f10ae9de14ebe14d3c38f0a3728a319a2773b3b1408f32e90f60fab74
+Size: 11642
+MD5sum: e1ea292fd74045df0aec5b79c09f407d
+SHA1: d5fc396a6b98528dc9e1a5aa60b2e3c6ff2b16d4
+SHA256: 87a445100498f0cade3f2e5986c8d218b39317b4fe2ceb43e1598e7e5bc553c4
 
 Package: com.luongvu92.bottomswipehome
 Name: BottomSwipeHome
-Version: 1.0.6
+Version: 1.0.7
 Architecture: iphoneos-arm
 Section: Tweaks
 Priority: optional
@@ -89,15 +89,16 @@ Homepage: https://luongvu92.github.io/cydia/
 Depiction: https://luongvu92.github.io/cydia/depictions/com.luongvu92.bottomswipehome/
 Icon: https://luongvu92.github.io/cydia/CydiaIcon.png
 Description: Chỉ vuốt dọc từ cạnh dưới hướng hiện tại lên để mở khóa màn hình khóa và thoát ứng dụng về Home trên iOS 10.
- - Quy đổi chuẩn xác hệ tọa độ theo hướng màn hình (Portrait / Landscape) và chỉ nhận cử chỉ vuốt dọc hướng thẳng lên từ đúng mép dưới vật lý; bỏ qua hoàn toàn thao tác vuốt từ mép trái/phải/trên hoặc vuốt ngang.
+ - Mở rộng vùng bắt đầu và độ nhạy góc vuốt tự nhiên (kể cả khi vuốt nhanh từ mép dưới hoặc hơi chéo ngón tay cái) để không bị rớt thao tác thoát app, đồng thời vẫn chặn hoàn toàn vuốt từ mép trái/phải/trên hoặc vuốt ngang.
+ - Quy đổi chuẩn xác hệ tọa độ theo hướng màn hình (Portrait / Landscape) và chỉ nhận cử chỉ vuốt dọc hướng lên từ cạnh dưới; giữ nguyên cử chỉ hệ thống khi cần.
  - Ở Màn hình khóa không đặt mật khẩu: vuốt dọc từ mép dưới lên để mở khóa trực tiếp (hoặc mở bàn phím mật khẩu sau khi nhấc tay nếu có mật khẩu, không gây vô hiệu hóa máy).
  - Trong ứng dụng / đa nhiệm: vuốt dọc từ mép dưới lên để thoát về Home ngay lập tức, tắt grabber và xử lý mọi ứng dụng kể cả toàn màn hình.
  - Tắt hoàn toàn cử chỉ mở Trung tâm kiểm soát (Control Center) để tránh xung đột với thao tác vuốt về Home.
-Filename: debs/com.luongvu92.bottomswipehome_1.0.6_iphoneos-arm.deb
-Size: 19024
-MD5sum: 10e4a568c97a945b7a54ec5d774e4aa5
-SHA1: 4ae7e2d518a57215db87c2ea9b5d23e55e1c5ac0
-SHA256: 44bbb70d87b78196d918efa6cda3c67f24a49ace335d3f7e0ac928b18a5ada03
+Filename: debs/com.luongvu92.bottomswipehome_1.0.7_iphoneos-arm.deb
+Size: 19614
+MD5sum: 9e27493009c0545f0f19512137a5bb93
+SHA1: e6524cda38b1f21601de55bf2423425df5911abe
+SHA256: 569737e33bcc9c0548074accbfe69c1eef3dcc1f4b32af427b70079393c34bb0
 
 Package: com.luongvu92.touchdeadzone
 Name: TouchDeadZone
@@ -117,7 +118,7 @@ Description: Chặn cảm ứng ma / liệt tại các vùng vỡ kính ở tầ
  - Mặc định khi cài mới đặt Enabled = false để an toàn tuyệt đối trên máy bình thường; không ghi đè cấu hình có sẵn khi nâng cấp.
  - Hỗ trợ file tắt khẩn cấp /var/mobile/touchdeadzone_disable và log kiểm tra tọa độ /tmp/tdz_debug.log.
 Filename: debs/com.luongvu92.touchdeadzone_1.0.0_iphoneos-arm.deb
-Size: 13538
-MD5sum: 658e3dcd5aa2e2371490fdc5e578c94b
-SHA1: bfa7124b7961cd322b83ebc90283752d030e57e4
-SHA256: a16a541e6f334cee1bceaa0cc7e5da7d7b0c192ef97948d1ed4eda489891f02e
+Size: 13534
+MD5sum: 4aefd58c8e3dc5503106d377073d58a6
+SHA1: 68ec00af2dbd8a04e1e9f1a5deddebb9757fd6f2
+SHA256: 46500f0c47c54e309f8e7082b7641b913f9d5e8e382e426c7100f994839070a2

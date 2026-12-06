@@ -42,10 +42,11 @@ Cấu hình sẵn các danh mục Karaoke Bolero đa kênh (Song ca, Tone Nữ, 
 
 - **Tương thích:** iOS 8.0 – 10.3.x, cần cài sẵn YouTube v2.0.0 + TubeReplacer.
 
-### BottomSwipeHome (`com.luongvu92.bottomswipehome` v1.0.6)
+### BottomSwipeHome (`com.luongvu92.bottomswipehome` v1.0.7)
 Chỉ vuốt dọc từ cạnh dưới hướng hiện tại lên để mở khóa màn hình khóa và thoát ứng dụng về Home trên iOS 10.
 
-- Quy đổi chuẩn xác hệ tọa độ theo hướng màn hình (Portrait / Landscape) và chỉ nhận cử chỉ vuốt dọc hướng thẳng lên từ đúng mép dưới vật lý; bỏ qua hoàn toàn thao tác vuốt từ mép trái/phải/trên hoặc vuốt ngang.
+- Mở rộng vùng bắt đầu và độ nhạy góc vuốt tự nhiên (kể cả khi vuốt nhanh từ mép dưới hoặc hơi chéo ngón tay cái) để không bị rớt thao tác thoát app, đồng thời vẫn chặn hoàn toàn vuốt từ mép trái/phải/trên hoặc vuốt ngang.
+- Quy đổi chuẩn xác hệ tọa độ theo hướng màn hình (Portrait / Landscape) và chỉ nhận cử chỉ vuốt dọc hướng lên từ cạnh dưới; giữ nguyên cử chỉ hệ thống khi cần.
 - Ở Màn hình khóa không đặt mật khẩu: vuốt dọc từ mép dưới lên để mở khóa trực tiếp (hoặc mở bàn phím mật khẩu sau khi nhấc tay nếu có mật khẩu, không gây vô hiệu hóa máy).
 - Trong ứng dụng / đa nhiệm: vuốt dọc từ mép dưới lên để thoát về Home ngay lập tức, tắt grabber và xử lý mọi ứng dụng kể cả toàn màn hình.
 - Tắt hoàn toàn cử chỉ mở Trung tâm kiểm soát (Control Center) để tránh xung đột với thao tác vuốt về Home.

@@ -162,7 +162,8 @@ static CGPoint BSHVectorInCurrentSpace(UIView *win, CGPoint vecInWin) {
 
 static BOOL BSHIsBottomEdgeStart(CGPoint curPt, CGRect curBounds) {
     CGFloat h = (curBounds.size.height > 1.0f) ? curBounds.size.height : 1024.0f;
-    return (curPt.y >= h - 64.0f && curPt.y <= h + 14.0f);
+    // Allow up to 180pt upward travel before ShouldBegin/Began fires on fast flicks
+    return (curPt.y >= h - 180.0f && curPt.y <= h + 24.0f);
 }
 
 static id BSHGetLockScreenManager(void) {
@@ -350,6 +351,14 @@ static BOOL hook_sgm_privIsAllowed(id self, SEL _cmd, NSUInteger type) {
     return orig_sgm_privIsAllowed ? orig_sgm_privIsAllowed(self, _cmd, type) : YES;
 }
 
+static BOOL (*orig_mdSgm_privIsAllowed)(id, SEL, NSUInteger) = NULL;
+static BOOL hook_mdSgm_privIsAllowed(id self, SEL _cmd, NSUInteger type) {
+    if (type == 3) {
+        return YES;
+    }
+    return orig_mdSgm_privIsAllowed ? orig_mdSgm_privIsAllowed(self, _cmd, type) : YES;
+}
+
 static void (*orig_sgm_disableGesture)(id, SEL, id, NSUInteger) = NULL;
 static void hook_sgm_disableGesture(id self, SEL _cmd, id gr, NSUInteger type) {
     // Keep ControlCenter's edge pan recognizer attached on LockScreen so BottomSwipeHome stays active.
@@ -377,8 +386,13 @@ static BOOL hook_cc_gestureShouldBegin(id self, SEL _cmd, UIGestureRecognizer *g
     UIView *win = gr.view;
     if (win) {
         CGRect curB = CGRectZero;
-        CGPoint startCur = BSHPointInCurrentSpace(win, [gr locationInView:win], &curB);
+        CGPoint locWin = [gr locationInView:win];
+        CGPoint startCur = BSHPointInCurrentSpace(win, locWin, &curB);
         if (!BSHIsBottomEdgeStart(startCur, curB)) {
+            BSHLog(@"ShouldBegin REJECT non-bottom startWin=(%.0f,%.0f) startCur=(%.0f,%.0f) cur=%.0fx%.0f winB=%.0fx%.0f",
+                   locWin.x, locWin.y, startCur.x, startCur.y,
+                   curB.size.width, curB.size.height,
+                   win.bounds.size.width, win.bounds.size.height);
             return NO;
         }
     }
@@ -386,7 +400,11 @@ static BOOL hook_cc_gestureShouldBegin(id self, SEL _cmd, UIGestureRecognizer *g
     gr.delaysTouchesEnded = YES;
     BOOL locked = BSHIsScreenLocked();
     BOOL inApp = !locked && BSHShouldActAsHome();
-    return (locked || inApp);
+    if (!locked && !inApp) {
+        BSHLog(@"ShouldBegin REJECT idle/home locked=%d inApp=%d", locked, inApp);
+        return NO;
+    }
+    return YES;
 }
 
 static void (*orig_cc_handleGesture)(id, SEL, UIPanGestureRecognizer *) = NULL;
@@ -448,13 +466,13 @@ static void hook_cc_handleGesture(id self, SEL _cmd, UIPanGestureRecognizer *gr)
         CGFloat bestHoriz = (upLoc >= upTrans) ? horizLoc : horizTrans;
         CGFloat upVel = -velCur.y;
 
-        BOOL dirOk = (bestUp >= bestHoriz * 1.5f);
+        BOOL dirOk = (bestUp >= bestHoriz * 0.65f);
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
 
         if (gBeganLocked) {
             // Wait for finger lift (Ended) on LockScreen so Passcode keypad never slides under active touches.
             if (st == UIGestureRecognizerStateEnded && !gTriggeredThisSwipe && !gBeganPassVisible) {
-                BOOL swipeOk = dirOk && (bestUp >= 18.0f || (upVel >= 140.0f && bestUp >= 10.0f)) && bestUp >= 6.0f;
+                BOOL swipeOk = dirOk && (bestUp >= 14.0f || (upVel >= 100.0f && bestUp >= 6.0f)) && bestUp >= 4.0f;
                 if (swipeOk && (now - gLastActionTs >= 0.45)) {
                     gTriggeredThisSwipe = YES;
                     gLastActionTs = now;
@@ -463,8 +481,8 @@ static void hook_cc_handleGesture(id self, SEL _cmd, UIPanGestureRecognizer *gr)
             }
         } else {
             if ((st == UIGestureRecognizerStateChanged || st == UIGestureRecognizerStateEnded) && !gTriggeredThisSwipe) {
-                BOOL draggedUp = (dirOk && bestUp >= 20.0f);
-                BOOL endedSwipe = (st == UIGestureRecognizerStateEnded && dirOk && upVel >= 150.0f && bestUp >= 8.0f);
+                BOOL draggedUp = (dirOk && bestUp >= 14.0f);
+                BOOL endedSwipe = (st == UIGestureRecognizerStateEnded && dirOk && (bestUp >= 8.0f || (upVel >= 80.0f && bestUp >= 4.0f)));
                 if ((draggedUp || endedSwipe) && (now - gLastActionTs >= 0.35)) {
                     gTriggeredThisSwipe = YES;
                     gLastActionTs = now;
@@ -530,11 +548,16 @@ static void BottomSwipeHomeInit(void) {
             MSHookMessageEx(sgm, @selector(_disableSystemGesture:withType:), (IMP)hook_sgm_disableGesture, (IMP *)&orig_sgm_disableGesture);
         }
 
+        Class mdSgm = objc_getClass("SBMainDisplaySystemGestureManager");
+        if (mdSgm) {
+            MSHookMessageEx(mdSgm, @selector(_isGestureWithTypeAllowed:), (IMP)hook_mdSgm_privIsAllowed, (IMP *)&orig_mdSgm_privIsAllowed);
+        }
+
         Class db = objc_getClass("SBDashBoardViewController");
         if (db) {
             MSHookMessageEx(db, @selector(isSystemGesturePermittedForPresentingController:), (IMP)hook_db_isSysGesturePermitted, (IMP *)&orig_db_isSysGesturePermitted);
         }
 
-        BSHLog(@"Initialized v1.0.6 on SpringBoard (strict vertical bottom-up unlock/Home swipe only)");
+        BSHLog(@"Initialized v1.0.7 on SpringBoard (responsive bottom-up unlock/Home swipe + ShouldBegin diagnostics)");
     }
 }
